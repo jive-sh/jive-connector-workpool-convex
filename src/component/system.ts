@@ -313,6 +313,7 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
               ownerHolder: input.caller.holder,
               maybeAccountId: Option.fromUndefinedOr(input.accountId),
               outcome: input.outcome,
+              maybeWarmKeys: Option.fromUndefinedOr(input.warmKeys),
               maybeNow: Option.none(),
             }),
           ),

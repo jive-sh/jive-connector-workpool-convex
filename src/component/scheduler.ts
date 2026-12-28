@@ -1,6 +1,13 @@
 import type { Infer } from "convex/values";
-import { Option, Record } from "effect";
-import { MAX_WARM_KEYS, type machineCapabilities, type machineStatus, type taskRequirements } from "jive-resource-provider-workpool";
+import { Array as Arr, Option, Record } from "effect";
+import {
+  AFFINITY_STARVATION_GUARD_MS,
+  isValidAffinityKey,
+  MAX_WARM_KEYS,
+  type machineCapabilities,
+  type machineStatus,
+  type taskRequirements,
+} from "jive-resource-provider-workpool";
 
 export type Capabilities = Infer<typeof machineCapabilities>;
 export type Requirements = Infer<typeof taskRequirements>;
@@ -21,15 +28,38 @@ export interface MachineCandidate {
   readonly lastAssignedAt: number;
 }
 
-/** Deduplicates non-empty affinity keys in order and caps them at MAX_WARM_KEYS. */
+/** Validates an optional soft affinity key against `AFFINITY_KEY_PATTERN` (`[A-Za-z0-9._:/#-]{1,128}`). */
+export function validateAffinityKey(maybeKey: Option.Option<string>): Option.Option<string> {
+  const maybeNonEmpty = Option.filter(maybeKey, (value) => value.length > 0);
+  if (Option.isSome(maybeNonEmpty) && !isValidAffinityKey(maybeNonEmpty.value)) {
+    throw new Error(`Invalid affinityKey "${maybeNonEmpty.value}": must match [A-Za-z0-9._:/#-]{1,128}.`);
+  }
+  return maybeNonEmpty;
+}
+
+/** Validates, deduplicates non-empty affinity keys in order, and caps them at MAX_WARM_KEYS. */
 export function normalizeWarmKeys(keys: ReadonlyArray<string>): Array<string> {
   const unique = new Set<string>();
   for (const key of keys) {
     if (key.length === 0) continue;
+    if (!isValidAffinityKey(key)) {
+      throw new Error(`Invalid warmKey "${key}": must match [A-Za-z0-9._:/#-]{1,128}.`);
+    }
     unique.add(key);
     if (unique.size >= MAX_WARM_KEYS) break;
   }
   return [...unique];
+}
+
+/** Whether two warm-key arrays contain the exact same set of keys (used to avoid fan-out index writes). */
+export function sameWarmKeySet(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  for (const key of b) {
+    if (!setA.has(key)) return false;
+  }
+  return true;
 }
 
 /** Whether a machine advertises the task's optional soft affinity key in its bounded `warmKeys` set. */
@@ -116,17 +146,28 @@ export function selectBestMachine<T extends MachineCandidate>(
 /**
  * Orders queued tasks matching `capabilities` so tasks whose soft `affinityKey` is present in `warmKeys` are assigned
  * first, preserving FIFO order within the warm and cold tiers.
+ *
+ * When `maybeNow` is provided and the oldest eligible queued task has waited longer than `AFFINITY_STARVATION_GUARD_MS`
+ * (60 s), strict FIFO order is used so hot affinity keys never starve cold queued tasks.
  */
-export function prioritizeQueuedTasksForMachine<T extends { readonly requirements: Requirements }>(
+export function prioritizeQueuedTasksForMachine<T extends { readonly requirements: Requirements; readonly createdAt: number }>(
   queued: ReadonlyArray<T>,
   capabilities: Capabilities,
   warmKeys: ReadonlyArray<string>,
   affinityKeyOf: (task: T) => Option.Option<string>,
+  maybeNow: Option.Option<number> = Option.none(),
 ): Array<T> {
+  const eligible = queued.filter((task) => matchesRequirements(capabilities, task.requirements));
+  if (eligible.length === 0) return [];
+
+  const maybeOldestWaitMs = Option.flatMap(maybeNow, (now) => Option.map(Arr.head(eligible), (first) => now - first.createdAt));
+  if (Option.exists(maybeOldestWaitMs, (waitMs) => waitMs > AFFINITY_STARVATION_GUARD_MS)) {
+    return eligible;
+  }
+
   const warm: Array<T> = [];
   const cold: Array<T> = [];
-  for (const task of queued) {
-    if (!matchesRequirements(capabilities, task.requirements)) continue;
+  for (const task of eligible) {
     if (hasWarmAffinity(warmKeys, affinityKeyOf(task))) {
       warm.push(task);
     } else {

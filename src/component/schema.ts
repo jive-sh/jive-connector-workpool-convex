@@ -83,4 +83,15 @@ export default defineSchema({
     .index("by_assigned_device_status", ["organization", "pool", "assignedDeviceId", "status", "assignedAt"])
     .index("by_claim_deadline", ["organization", "pool", "status", "claimDeadlineAt"])
     .index("by_lease_deadline", ["organization", "pool", "status", "leaseDeadlineAt"]),
+
+  /** Zero-fan-out O(1) warm-key index table updated only when a machine's warmKeys membership changes. */
+  workpoolWarmKeys: defineTable({
+    organization: v.string(),
+    pool: v.string(),
+    affinityKey: v.string(),
+    deviceId: v.string(),
+    warmedAt: v.number(),
+  })
+    .index("by_pool_key_warmed", ["organization", "pool", "affinityKey", "warmedAt"])
+    .index("by_pool_device", ["organization", "pool", "deviceId"]),
 });

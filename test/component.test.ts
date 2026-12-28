@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Option, Schema } from "effect";
-import { MAX_WARM_KEYS } from "jive-resource-provider-workpool";
+import { AFFINITY_STARVATION_GUARD_MS, MAX_WARM_KEYS } from "jive-resource-provider-workpool";
 import { api } from "../src/component/_generated/api";
 import * as machinesModule from "../src/component/machines";
 import schema from "../src/component/schema";
@@ -1044,6 +1044,7 @@ describe("workpool Convex component engine", () => {
           id: "prod/job-1",
           deviceId: "pod-1",
           outcome: { endState: "done" },
+          warmKeys: ["repo:chaine", "open-empires/aoe2-in-browser#main"],
         }),
       );
       expect(completed.status).toBe("completed");
@@ -1057,5 +1058,250 @@ describe("workpool Convex component engine", () => {
         },
       });
     }
+  });
+
+  test("O(1) workpoolWarmKeys index routes directly to warm machines past the 16-machine cold window, updates lazily on complete with zero fan-out writes, and enforces 60s starvation guard", async () => {
+    const t = makeTest();
+    const t0 = 9_000_000;
+    const branchKey = "open-empires/aoe2-in-browser#main";
+
+    // Register 18 cold machines with lastAssignedAt = 0, then 1 warm machine with lastAssignedAt > 0
+    // so the warm machine sits AFTER all 18 cold machines in by_pool_dispatch (outside .take(16)).
+    for (let i = 0; i < 18; i += 1) {
+      await t.mutation(api.workpool.registerMachine, {
+        organization: "chaine",
+        pool: "fleet",
+        deviceId: `cold-${String(i).padStart(2, "0")}`,
+        ownerHolder: `pool:fleet:cold-${i}`,
+        hostKind: "digitalocean",
+        maxConcurrent: 2,
+        capabilities: baseCapabilities,
+        now: t0 + i,
+      });
+    }
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "fleet",
+      deviceId: "warm-target",
+      ownerHolder: "pool:fleet:warm-target",
+      hostKind: "digitalocean",
+      maxConcurrent: 2,
+      capabilities: baseCapabilities,
+      warmKeys: [branchKey],
+      now: t0 + 100,
+    });
+    // Force warm-target's lastAssignedAt to be newer than all 18 cold machines so by_pool_dispatch.take(16) cannot see it.
+    await t.run(async (ctx) => {
+      const maybeWarmMachine = Option.fromNullOr(
+        await ctx.db
+          .query("workpoolMachines")
+          .withIndex("by_pool_device", (q) => q.eq("organization", "chaine").eq("pool", "fleet").eq("deviceId", "warm-target"))
+          .unique(),
+      );
+      if (Option.isSome(maybeWarmMachine)) {
+        await ctx.db.patch(maybeWarmMachine.value._id, { lastAssignedAt: t0 + 50 });
+      }
+    });
+
+    // O(1) lookup via workpoolWarmKeys.by_pool_key_warmed MUST find warm-target directly!
+    const hit = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "fleet",
+        taskId: "aoe2-hit-1",
+        workflow: "aoe2-decomp",
+        step: "compile",
+        flowId: "flow-aoe2-1",
+        affinityKey: branchKey,
+      },
+      now: t0 + 200,
+    });
+    expect(Option.fromNullOr(hit.task.assignedDeviceId)).toEqual(Option.some("warm-target"));
+
+    // Verify zero fan-out writes on unchanged heartbeat / complete: warmedAt stays identical.
+    const initialWarmedAt = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("workpoolWarmKeys")
+        .withIndex("by_pool_device", (q) => q.eq("organization", "chaine").eq("pool", "fleet").eq("deviceId", "warm-target"))
+        .take(32);
+      return rows.map((row) => ({ key: row.affinityKey, warmedAt: row.warmedAt }));
+    });
+    expect(initialWarmedAt).toEqual([{ key: branchKey, warmedAt: t0 + 100 }]);
+
+    // Claim within the 20s claim deadline, then verify zero fan-out writes on unchanged heartbeat.
+    const claimedHit = await t.mutation(api.workpool.claimTask, {
+      organization: "chaine",
+      pool: "fleet",
+      taskId: "aoe2-hit-1",
+      deviceId: "warm-target",
+      ownerHolder: "pool:fleet:warm-target",
+      now: t0 + 1_000,
+    });
+    expect(claimedHit.status).toBe("claimed");
+
+    await t.mutation(api.workpool.heartbeatMachine, {
+      organization: "chaine",
+      pool: "fleet",
+      deviceId: "warm-target",
+      ownerHolder: "pool:fleet:warm-target",
+      warmKeys: [branchKey],
+      now: t0 + 60_000,
+    });
+    const afterUnchangedBeat = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("workpoolWarmKeys")
+        .withIndex("by_pool_device", (q) => q.eq("organization", "chaine").eq("pool", "fleet").eq("deviceId", "warm-target"))
+        .take(32);
+      return rows.map((row) => ({ key: row.affinityKey, warmedAt: row.warmedAt }));
+    });
+    expect(afterUnchangedBeat).toEqual([{ key: branchKey, warmedAt: t0 + 100 }]);
+
+    // Complete with a newly warmed second key piggybacked on complete -> zero extra mutations!
+    const secondKey = "jive-sh/synced-skills#main";
+    await t.mutation(api.workpool.completeTask, {
+      organization: "chaine",
+      pool: "fleet",
+      taskId: "aoe2-hit-1",
+      deviceId: "warm-target",
+      ownerHolder: "pool:fleet:warm-target",
+      outcome: { endState: "done" },
+      warmKeys: [branchKey, secondKey],
+      now: t0 + 62_000,
+    });
+
+    const afterCompleteWarm = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("workpoolWarmKeys")
+        .withIndex("by_pool_device", (q) => q.eq("organization", "chaine").eq("pool", "fleet").eq("deviceId", "warm-target"))
+        .take(32);
+      return rows.map((row) => ({ key: row.affinityKey, warmedAt: row.warmedAt }));
+    });
+    expect(afterCompleteWarm).toEqual([
+      { key: branchKey, warmedAt: t0 + 100 },
+      { key: secondKey, warmedAt: t0 + 62_000 },
+    ]);
+
+    // Removing the machine cleans up its workpoolWarmKeys rows completely.
+    const removed = await t.mutation(api.workpool.removeMachineAdmin, {
+      organization: "chaine",
+      pool: "fleet",
+      deviceId: "warm-target",
+    });
+    expect(removed).toBe(true);
+    const afterRemove = await t.run(async (ctx) =>
+      ctx.db
+        .query("workpoolWarmKeys")
+        .withIndex("by_pool_device", (q) => q.eq("organization", "chaine").eq("pool", "fleet").eq("deviceId", "warm-target"))
+        .take(32),
+    );
+    expect(afterRemove).toEqual([]);
+
+    // Expiring an online warm machine via reassignExpired also clears its workpoolWarmKeys rows so dead VMs cannot clog .take(8) slots.
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "fleet",
+      deviceId: "warm-expiring",
+      ownerHolder: "pool:fleet:warm-expiring",
+      hostKind: "digitalocean",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      warmKeys: [branchKey, secondKey],
+      now: t0 + 62_500,
+    });
+    const beforeExpire = await t.run(async (ctx) =>
+      ctx.db
+        .query("workpoolWarmKeys")
+        .withIndex("by_pool_device", (q) => q.eq("organization", "chaine").eq("pool", "fleet").eq("deviceId", "warm-expiring"))
+        .take(32),
+    );
+    expect(beforeExpire.map((row) => row.affinityKey)).toEqual([branchKey, secondKey]);
+
+    const swept = await t.mutation(api.workpool.reassignExpired, {
+      organization: "chaine",
+      pool: "fleet",
+      now: t0 + 62_500 + 300_000,
+    });
+    expect(swept.markedOffline).toBeGreaterThanOrEqual(1);
+    const afterExpire = await t.run(async (ctx) =>
+      ctx.db
+        .query("workpoolWarmKeys")
+        .withIndex("by_pool_device", (q) => q.eq("organization", "chaine").eq("pool", "fleet").eq("deviceId", "warm-expiring"))
+        .take(32),
+    );
+    expect(afterExpire).toEqual([]);
+
+    // Invalid affinityKey fails closed.
+    await expect(
+      t.mutation(api.workpool.enqueueTask, {
+        organization: "chaine",
+        spec: {
+          pool: "fleet",
+          taskId: "bad-key",
+          workflow: "aoe2-decomp",
+          step: "compile",
+          flowId: "flow-bad",
+          affinityKey: "invalid key with space",
+        },
+        now: t0 + 63_000,
+      }),
+    ).rejects.toThrow(/Invalid affinityKey/);
+  });
+
+  test("starvation guard dispatches cold task first after AFFINITY_STARVATION_GUARD_MS when warm machine frees a slot", async () => {
+    const t = makeTest();
+    const t0 = 10_000_000;
+    const warmKey = "jive-sh/workflow-platform#main";
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "fair",
+      deviceId: "worker-1",
+      ownerHolder: "pool:fair:1",
+      hostKind: "digitalocean",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      warmKeys: [warmKey],
+      now: t0,
+    });
+
+    // Fill the single slot with blocker task.
+    await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: { pool: "fair", taskId: "blocker", workflow: "w", step: "s", flowId: "f-blocker", affinityKey: warmKey },
+      now: t0 + 100,
+    });
+    await t.mutation(api.workpool.claimTask, {
+      organization: "chaine",
+      pool: "fair",
+      taskId: "blocker",
+      deviceId: "worker-1",
+      ownerHolder: "pool:fair:1",
+      now: t0 + 200,
+    });
+
+    // Queue an older cold task at t0 + 1_000 and a newer warm task at t0 + 5_000.
+    await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: { pool: "fair", taskId: "cold-old", workflow: "w", step: "s", flowId: "f-cold", affinityKey: "other/repo#main" },
+      now: t0 + 1_000,
+    });
+    await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: { pool: "fair", taskId: "warm-new", workflow: "w", step: "s", flowId: "f-warm", affinityKey: warmKey },
+      now: t0 + 5_000,
+    });
+
+    // Complete blocker AFTER cold-old has waited > AFFINITY_STARVATION_GUARD_MS -> strict FIFO picks cold-old!
+    const done = await t.mutation(api.workpool.completeTask, {
+      organization: "chaine",
+      pool: "fair",
+      taskId: "blocker",
+      deviceId: "worker-1",
+      ownerHolder: "pool:fair:1",
+      outcome: { endState: "done" },
+      now: t0 + 1_000 + AFFINITY_STARVATION_GUARD_MS + 1,
+    });
+    expect(Option.fromNullOr(done.nextAssignedTaskId)).toEqual(Option.some("cold-old"));
   });
 });

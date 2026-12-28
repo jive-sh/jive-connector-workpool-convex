@@ -7,7 +7,7 @@
       "dependencies": {
         "effect": "4.2.2",
         "jive-abstract-connector": "0.20.0",
-        "jive-resource-provider-workpool": "0.1.0",
+        "jive-resource-provider-workpool": "0.2.0",
       },
       "devDependencies": {
         "@types/bun": "^1.4.4",
@@ -185,7 +185,7 @@
 
     "jive-abstract-resource-provider-windows-x64": ["jive-abstract-resource-provider@0.7.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-skscg5SIib8oTd3Vb1qnu/1dQZ1SgZYWAOyA7GYOUcTx3lvs62kwEa6ykEBrYAMSu+blri4K4oyyfEz8a6lQ/w=="],
 
-    "jive-resource-provider-workpool": ["jive-resource-provider-workpool@0.1.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.7.0" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-iDPC2kLDdnd2tT4uchl4jo/hTbWZ/9YtkRVyfBC7oj8/1E/FoYquELgNMzWYejRhwmJvDyr7r38G1LEjcke2NQ=="],
+    "jive-resource-provider-workpool": ["jive-resource-provider-workpool@0.2.0", "", { "dependencies": { "jive-abstract-resource-provider": "0.7.0" }, "peerDependencies": { "convex": "^1.48.0", "effect": "^4.0.0", "typescript": "^5.9.3" } }, "sha512-eIOLFXIRlneeBsKBMmYZRJk02pjpdff7XYf6IOlm7DKsKRGL77iNIhuLbMlfD/EJPaPkKFvyR55mOs0mffcs9A=="],
 
     "jsonc-parser": ["jsonc-parser@3.3.1", "", {}, "sha512-HUgH65KyejrUFPvHFPbqOY0rsFip3Bo5wb4ngvdi1EpCYWUQDC5V+Y7mZws+DLkr4M//zQJoanu1SP+87Dv1oQ=="],
 

@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { Option } from "effect";
-import { MAX_WARM_KEYS } from "jive-resource-provider-workpool";
+import { AFFINITY_STARVATION_GUARD_MS, MAX_AFFINITY_KEY_LEN, MAX_WARM_KEYS } from "jive-resource-provider-workpool";
 import {
   matchesRequirements,
   normalizeWarmKeys,
   prioritizeQueuedTasksForMachine,
+  sameWarmKeySet,
   selectBestMachine,
+  validateAffinityKey,
   type MachineCandidate,
   type Requirements,
 } from "../src/component/scheduler";
@@ -34,14 +36,35 @@ const baseCandidate: MachineCandidate = {
   lastAssignedAt: 0,
 };
 
-describe("normalizeWarmKeys", () => {
+describe("normalizeWarmKeys & validateAffinityKey", () => {
   test("deduplicates non-empty keys in order and caps at MAX_WARM_KEYS", () => {
-    const raw = ["", "repo:a", "repo:b", "repo:a", "", ...Array.from({ length: 40 }, (_, i) => `repo:${i}`)];
+    const raw = [
+      "",
+      "open-empires/aoe2-in-browser#main",
+      "repo:b",
+      "open-empires/aoe2-in-browser#main",
+      "",
+      ...Array.from({ length: 40 }, (_, i) => `repo:${i}`),
+    ];
     const normalized = normalizeWarmKeys(raw);
     expect(normalized.length).toBe(MAX_WARM_KEYS);
-    expect(normalized.slice(0, 4)).toEqual(["repo:a", "repo:b", "repo:0", "repo:1"]);
+    expect(normalized.slice(0, 4)).toEqual(["open-empires/aoe2-in-browser#main", "repo:b", "repo:0", "repo:1"]);
     expect(new Set(normalized).size).toBe(MAX_WARM_KEYS);
     expect(normalized.includes("")).toBe(false);
+  });
+
+  test("rejects invalid affinity keys and warm keys", () => {
+    expect(validateAffinityKey(Option.some("open-empires/aoe2-in-browser#main"))).toEqual(Option.some("open-empires/aoe2-in-browser#main"));
+    expect(validateAffinityKey(Option.some(""))).toEqual(Option.none());
+    expect(() => validateAffinityKey(Option.some("bad key with space"))).toThrow(/Invalid affinityKey/);
+    expect(() => validateAffinityKey(Option.some("a".repeat(MAX_AFFINITY_KEY_LEN + 1)))).toThrow(/Invalid affinityKey/);
+    expect(() => normalizeWarmKeys(["valid#main", "bad key"])).toThrow(/Invalid warmKey/);
+  });
+
+  test("sameWarmKeySet compares set membership independent of order", () => {
+    expect(sameWarmKeySet(["a#main", "b#dev"], ["b#dev", "a#main"])).toBe(true);
+    expect(sameWarmKeySet(["a#main"], ["a#main", "b#dev"])).toBe(false);
+    expect(sameWarmKeySet(["a#main"], ["a#other"])).toBe(false);
   });
 });
 
@@ -165,13 +188,28 @@ describe("selectBestMachine", () => {
 describe("prioritizeQueuedTasksForMachine", () => {
   test("places warm-affinity tasks ahead of cold tasks while preserving FIFO and hard capability filtering", () => {
     const queued = [
-      { id: "cold-1", requirements: { tools: ["bun"] }, maybeAffinityKey: Option.none<string>() },
-      { id: "incompat-warm", requirements: { tools: ["cuda"] }, maybeAffinityKey: Option.some("repo:chaine") },
-      { id: "warm-1", requirements: { tools: ["bun"] }, maybeAffinityKey: Option.some("repo:chaine") },
-      { id: "cold-2", requirements: {}, maybeAffinityKey: Option.some("repo:other") },
-      { id: "warm-2", requirements: {}, maybeAffinityKey: Option.some("repo:chaine") },
+      { id: "cold-1", createdAt: 10_000, requirements: { tools: ["bun"] }, maybeAffinityKey: Option.none<string>() },
+      { id: "incompat-warm", createdAt: 10_100, requirements: { tools: ["cuda"] }, maybeAffinityKey: Option.some("repo:chaine") },
+      { id: "warm-1", createdAt: 10_200, requirements: { tools: ["bun"] }, maybeAffinityKey: Option.some("repo:chaine") },
+      { id: "cold-2", createdAt: 10_300, requirements: {}, maybeAffinityKey: Option.some("repo:other") },
+      { id: "warm-2", createdAt: 10_400, requirements: {}, maybeAffinityKey: Option.some("repo:chaine") },
     ];
-    const ordered = prioritizeQueuedTasksForMachine(queued, baseCapabilities, ["repo:chaine"], (task) => task.maybeAffinityKey);
+    const ordered = prioritizeQueuedTasksForMachine(queued, baseCapabilities, ["repo:chaine"], (task) => task.maybeAffinityKey, Option.some(20_000));
     expect(ordered.map((t) => t.id)).toEqual(["warm-1", "warm-2", "cold-1", "cold-2"]);
+  });
+
+  test("falls back to strict FIFO once the oldest eligible task exceeds AFFINITY_STARVATION_GUARD_MS", () => {
+    const queued = [
+      { id: "cold-starved", createdAt: 10_000, requirements: { tools: ["bun"] }, maybeAffinityKey: Option.some("repo:other#main") },
+      { id: "warm-fresh", createdAt: 65_000, requirements: { tools: ["bun"] }, maybeAffinityKey: Option.some("open-empires/aoe2-in-browser#main") },
+    ];
+    const ordered = prioritizeQueuedTasksForMachine(
+      queued,
+      baseCapabilities,
+      ["open-empires/aoe2-in-browser#main"],
+      (task) => task.maybeAffinityKey,
+      Option.some(10_000 + AFFINITY_STARVATION_GUARD_MS + 1),
+    );
+    expect(ordered.map((t) => t.id)).toEqual(["cold-starved", "warm-fresh"]);
   });
 });

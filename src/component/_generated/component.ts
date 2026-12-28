@@ -991,6 +991,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             retryable?: boolean;
             spend?: Record<string, number>;
           };
+          warmKeys?: Array<string>;
         },
         | {
             nextAssignedTaskId: string | null;
@@ -1760,6 +1761,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           ownerHolder: string;
           pool: string;
           taskId: string;
+          warmKeys?: Array<string>;
         },
         {
           nextAssignedTaskId: string | null;

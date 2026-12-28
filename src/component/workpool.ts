@@ -10,6 +10,7 @@ import {
   machineCapabilities,
   machineResource,
   machineStatus,
+  MAX_WARM_KEYS,
   poolResource,
   taskOutcome,
   taskRequirements,
@@ -19,10 +20,20 @@ import {
 } from "jive-resource-provider-workpool";
 import type { DataModel, Doc } from "./_generated/dataModel";
 import { internalMutation, mutation, query } from "./_generated/server";
-import { normalizeWarmKeys, prioritizeQueuedTasksForMachine, selectBestMachine, type Capabilities, type MachineStatus } from "./scheduler";
+import {
+  normalizeWarmKeys,
+  prioritizeQueuedTasksForMachine,
+  sameWarmKeySet,
+  selectBestMachine,
+  validateAffinityKey,
+  type Capabilities,
+  type MachineStatus,
+} from "./scheduler";
 
 /** Bounded index-read caps; every query terminates in `.unique()`, `.first()`, or `.take(N)` with zero table scans. */
-const DISPATCH_CANDIDATE_LIMIT = 32;
+const WARM_KEY_CANDIDATE_LIMIT = 8;
+const COLD_DISPATCH_CANDIDATE_LIMIT = 16;
+const WARM_KEY_DEVICE_READ_LIMIT = MAX_WARM_KEYS * 2;
 const QUEUE_SCAN_LIMIT = 32;
 const REASSIGN_DEFAULT_LIMIT = 32;
 const REASSIGN_MAX_LIMIT = 64;
@@ -261,28 +272,98 @@ async function assignTaskToMachine(ctx: DbMutationCtx, task: TaskDoc, machine: M
   return { ...task, ...patch };
 }
 
-/** Attempts to dispatch a single queued task to the best eligible online machine in the pool (preferring soft warm affinity). */
+/**
+ * Synchronizes a machine's `workpoolWarmKeys` index rows with zero fan-out writes when key membership is unchanged.
+ */
+async function syncWorkpoolWarmKeys(
+  ctx: DbMutationCtx,
+  organization: string,
+  pool: string,
+  deviceId: string,
+  prevWarmKeys: ReadonlyArray<string>,
+  nextWarmKeys: ReadonlyArray<string>,
+  now: number,
+): Promise<void> {
+  if (sameWarmKeySet(prevWarmKeys, nextWarmKeys)) return;
+  const existingRows = await ctx.db
+    .query("workpoolWarmKeys")
+    .withIndex("by_pool_device", (q) => q.eq("organization", organization).eq("pool", pool).eq("deviceId", deviceId))
+    .take(WARM_KEY_DEVICE_READ_LIMIT);
+  const nextSet = new Set(nextWarmKeys);
+  const kept = new Set<string>();
+  for (const row of existingRows) {
+    if (!nextSet.has(row.affinityKey) || kept.has(row.affinityKey)) {
+      await ctx.db.delete(row._id);
+    } else {
+      kept.add(row.affinityKey);
+    }
+  }
+  for (const affinityKey of nextWarmKeys) {
+    if (kept.has(affinityKey)) continue;
+    await ctx.db.insert("workpoolWarmKeys", {
+      organization,
+      pool,
+      affinityKey,
+      deviceId,
+      warmedAt: now,
+    });
+  }
+}
+
+/** Deletes all `workpoolWarmKeys` index rows for a removed machine (bounded by `WARM_KEY_DEVICE_READ_LIMIT`). */
+async function clearWorkpoolWarmKeys(ctx: DbMutationCtx, organization: string, pool: string, deviceId: string): Promise<void> {
+  const existingRows = await ctx.db
+    .query("workpoolWarmKeys")
+    .withIndex("by_pool_device", (q) => q.eq("organization", organization).eq("pool", pool).eq("deviceId", deviceId))
+    .take(WARM_KEY_DEVICE_READ_LIMIT);
+  for (const row of existingRows) {
+    await ctx.db.delete(row._id);
+  }
+}
+
+/** Attempts to dispatch a single queued task to the best eligible online machine in the pool (O(1) warm lookup, then cold fallback). */
 async function dispatchQueuedTask(
   ctx: DbMutationCtx,
   task: TaskDoc,
   now: number,
   maybeExcludeDeviceId: Option.Option<string> = Option.none(),
 ): Promise<TaskDoc> {
+  const maybeAffinityKey = Option.fromNullOr(task.affinityKey);
+  if (Option.isSome(maybeAffinityKey)) {
+    const warmEntries = await ctx.db
+      .query("workpoolWarmKeys")
+      .withIndex("by_pool_key_warmed", (q) => q.eq("organization", task.organization).eq("pool", task.pool).eq("affinityKey", maybeAffinityKey.value))
+      .order("desc")
+      .take(WARM_KEY_CANDIDATE_LIMIT);
+
+    const warmMachines: Array<MachineDoc> = [];
+    const seenDevices = new Set<string>();
+    for (const entry of warmEntries) {
+      if (seenDevices.has(entry.deviceId)) continue;
+      if (Option.exists(maybeExcludeDeviceId, (excluded) => excluded === entry.deviceId)) continue;
+      seenDevices.add(entry.deviceId);
+      const maybeMachine = await readMachine(ctx, task.organization, task.pool, entry.deviceId);
+      if (Option.isSome(maybeMachine)) warmMachines.push(maybeMachine.value);
+    }
+    const maybeBestWarm = selectBestMachine(warmMachines, task.requirements, now, maybeAffinityKey);
+    if (Option.isSome(maybeBestWarm)) return await assignTaskToMachine(ctx, task, maybeBestWarm.value, now);
+  }
+
   const candidates = await ctx.db
     .query("workpoolMachines")
     .withIndex("by_pool_dispatch", (q) => q.eq("organization", task.organization).eq("pool", task.pool).eq("status", "online").eq("hasFreeSlot", true))
-    .take(DISPATCH_CANDIDATE_LIMIT);
+    .take(COLD_DISPATCH_CANDIDATE_LIMIT);
 
   const filtered = Option.match(maybeExcludeDeviceId, {
     onNone: () => candidates,
     onSome: (excluded) => candidates.filter((machine) => machine.deviceId !== excluded),
   });
-  const maybeBest = selectBestMachine(filtered, task.requirements, now, Option.fromNullOr(task.affinityKey));
+  const maybeBest = selectBestMachine(filtered, task.requirements, now, maybeAffinityKey);
   if (Option.isNone(maybeBest)) return task;
   return await assignTaskToMachine(ctx, task, maybeBest.value, now);
 }
 
-/** Fills available slots on one newly registered or newly freed machine from matching queued tasks (warm affinity first, then FIFO). */
+/** Fills available slots on one newly registered or newly freed machine from matching queued tasks (warm affinity first with 60s starvation guard, then FIFO). */
 async function assignQueuedTasksToMachine(ctx: DbMutationCtx, machineId: GenericId<"workpoolMachines">, now: number): Promise<Array<string>> {
   const maybeInitial = Option.fromNullOr(await ctx.db.get(machineId));
   if (Option.isNone(maybeInitial)) return [];
@@ -296,7 +377,13 @@ async function assignQueuedTasksToMachine(ctx: DbMutationCtx, machineId: Generic
     .withIndex("by_pool_status_created", (q) => q.eq("organization", machine.organization).eq("pool", machine.pool).eq("status", "queued"))
     .take(QUEUE_SCAN_LIMIT);
 
-  const prioritized = prioritizeQueuedTasksForMachine(queued, machine.capabilities, machine.warmKeys, (task) => Option.fromNullOr(task.affinityKey));
+  const prioritized = prioritizeQueuedTasksForMachine(
+    queued,
+    machine.capabilities,
+    machine.warmKeys,
+    (task) => Option.fromNullOr(task.affinityKey),
+    Option.some(now),
+  );
 
   const assignedTaskIds: Array<string> = [];
   for (const task of prioritized) {
@@ -335,6 +422,9 @@ async function releaseMachineSlot(
     activeCount: nextActive,
     hasFreeSlot: nextHasFreeSlot,
   });
+  if (markOffline) {
+    await clearWorkpoolWarmKeys(ctx, organization, pool, deviceId);
+  }
   return Option.some({
     ...machine,
     status: nextStatus,
@@ -389,6 +479,7 @@ export async function registerMachineInDb(
       expiresAt: now + heartbeatTtlMs,
     };
     await ctx.db.patch(existing._id, patch);
+    await syncWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId, existing.status === "offline" ? [] : existing.warmKeys, warmKeys, now);
     const assignedTaskIds = nextHasFreeSlot ? await assignQueuedTasksToMachine(ctx, existing._id, now) : [];
     const fallback = { ...existing, ...patch };
     const latest = assignedTaskIds.length > 0 ? Option.getOrElse(Option.fromNullOr(await ctx.db.get(existing._id)), () => fallback) : fallback;
@@ -414,6 +505,7 @@ export async function registerMachineInDb(
     lastAssignedAt: 0,
   };
   const id = await ctx.db.insert("workpoolMachines", row);
+  await syncWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId, [], warmKeys, now);
   const assignedTaskIds = await assignQueuedTasksToMachine(ctx, id, now);
   const fallback = { _id: id, _creationTime: now, ...row };
   const latest = assignedTaskIds.length > 0 ? Option.getOrElse(Option.fromNullOr(await ctx.db.get(id)), () => fallback) : fallback;
@@ -471,6 +563,9 @@ export async function heartbeatMachineInDb(
     expiresAt: now + heartbeatTtlMs,
   };
   await ctx.db.patch(existing._id, patch);
+  if (Option.isSome(args.maybeWarmKeys) || (existing.status === "offline" && nextStatus === "online")) {
+    await syncWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId, existing.status === "offline" ? [] : existing.warmKeys, nextWarmKeys, now);
+  }
 
   const assignedTaskIds = nextHasFreeSlot ? await assignQueuedTasksToMachine(ctx, existing._id, now) : [];
   const fallback = { ...existing, ...patch };
@@ -520,7 +615,7 @@ export async function unregisterMachineInDb(
   assertMachineOwnership(existing, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
 
-  // Mark offline first so reassigned tasks cannot land back on this device.
+  // Mark offline and clear warm-key index entries so reassigned/new tasks never waste warm lookup slots on an unregistered device.
   await ctx.db.patch(existing._id, {
     status: "offline",
     hasFreeSlot: false,
@@ -528,6 +623,7 @@ export async function unregisterMachineInDb(
     lastHeartbeatAt: now,
     expiresAt: now,
   });
+  await clearWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId);
 
   const unacknowledged = await ctx.db
     .query("workpoolTasks")
@@ -575,7 +671,7 @@ export async function enqueueTaskInDb(
   const claimTimeoutMs = Option.getOrElse(Option.fromUndefinedOr(spec.claimTimeoutMs), () => settings.claimTimeoutMs);
   const leaseMs = Option.getOrElse(Option.fromUndefinedOr(spec.leaseMs), () => settings.defaultLeaseMs);
   const maxAttempts = Option.getOrElse(Option.fromUndefinedOr(spec.maxAttempts), () => DEFAULT_MAX_ATTEMPTS);
-  const maybeAffinityKey = normalizeNonEmpty(Option.fromUndefinedOr(spec.affinityKey));
+  const maybeAffinityKey = validateAffinityKey(Option.fromUndefinedOr(spec.affinityKey));
 
   const baseRow = {
     organization,
@@ -741,6 +837,7 @@ export async function completeTaskInDb(
     readonly ownerHolder: string;
     readonly maybeAccountId: Option.Option<string>;
     readonly outcome: TaskOutcome;
+    readonly maybeWarmKeys: Option.Option<ReadonlyArray<string>>;
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<{ readonly task: TaskWire } & NextAssignedWire> {
@@ -755,6 +852,7 @@ export async function completeTaskInDb(
   }
 
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
+  const maybeNextWarmKeys = Option.map(args.maybeWarmKeys, normalizeWarmKeys);
   const patch = {
     status: "completed" as const,
     ...CLEAR_DEADLINES,
@@ -765,6 +863,16 @@ export async function completeTaskInDb(
   await ctx.db.patch(task._id, patch);
 
   const maybeFreed = await releaseMachineSlot(ctx, args.organization, args.pool, args.deviceId, "active", false);
+  if (Option.isSome(maybeFreed) && Option.isSome(maybeNextWarmKeys)) {
+    const freed = maybeFreed.value;
+    const nextWarmKeys = maybeNextWarmKeys.value;
+    const sameOrder =
+      freed.warmKeys.length === nextWarmKeys.length && freed.warmKeys.every((key, i) => Option.contains(Option.fromUndefinedOr(nextWarmKeys[i]), key));
+    if (!sameOrder) {
+      await ctx.db.patch(freed._id, { warmKeys: nextWarmKeys });
+    }
+    await syncWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId, freed.warmKeys, nextWarmKeys, now);
+  }
   const assigned = Option.isSome(maybeFreed) ? await assignQueuedTasksToMachine(ctx, maybeFreed.value._id, now) : [];
 
   return {
@@ -909,6 +1017,7 @@ export async function reassignExpiredInDb(
 
   for (const machine of expiredMachines) {
     await ctx.db.patch(machine._id, { status: "offline", hasFreeSlot: false });
+    await clearWorkpoolWarmKeys(ctx, machine.organization, machine.pool, machine.deviceId);
     markedOffline += 1;
   }
 
@@ -1270,6 +1379,9 @@ export const updateMachineAdmin = mutation({
       hasFreeSlot: nextHasFreeSlot,
     };
     await ctx.db.patch(existing._id, patch);
+    if (Option.isSome(Option.fromUndefinedOr(args.warmKeys))) {
+      await syncWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId, existing.warmKeys, nextWarmKeys, now);
+    }
     if (nextHasFreeSlot) {
       await assignQueuedTasksToMachine(ctx, existing._id, now);
     }
@@ -1285,6 +1397,7 @@ export const removeMachineAdmin = mutation({
   handler: async (ctx, args) => {
     const maybeExisting = await readMachine(ctx, args.organization, args.pool, args.deviceId);
     if (Option.isNone(maybeExisting)) return false;
+    await clearWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId);
     await ctx.db.delete(maybeExisting.value._id);
     return true;
   },
@@ -1391,6 +1504,7 @@ export const completeTask = mutation({
     ownerHolder: v.string(),
     accountId: v.optional(v.string()),
     outcome: taskOutcome,
+    warmKeys: v.optional(v.array(v.string())),
     now: v.optional(v.number()),
   },
   returns: v.object({
@@ -1406,6 +1520,7 @@ export const completeTask = mutation({
       ownerHolder: args.ownerHolder,
       maybeAccountId: Option.fromUndefinedOr(args.accountId),
       outcome: args.outcome,
+      maybeWarmKeys: Option.fromUndefinedOr(args.warmKeys),
       maybeNow: Option.fromUndefinedOr(args.now),
     }),
 });
