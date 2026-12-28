@@ -1,0 +1,1 @@
+{ "extends": "jive-abstract-connector/tsconfig.package.json" }

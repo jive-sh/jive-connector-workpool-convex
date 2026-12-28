@@ -1,0 +1,1061 @@
+import { describe, expect, test } from "bun:test";
+import { makeFunctionReference } from "convex/server";
+import { convexTest } from "convex-test";
+import { Option, Schema } from "effect";
+import { MAX_WARM_KEYS } from "jive-resource-provider-workpool";
+import { api } from "../src/component/_generated/api";
+import * as machinesModule from "../src/component/machines";
+import schema from "../src/component/schema";
+import * as tasksModule from "../src/component/tasks";
+import { workpoolConvexIdentity } from "../src/identity";
+
+const callMutation = (t: ReturnType<typeof makeTest>, name: string, args: Record<string, unknown>) =>
+  t.mutation(makeFunctionReference<"mutation", Record<string, unknown>, unknown>(name), args);
+
+const callQuery = (t: ReturnType<typeof makeTest>, name: string, args: Record<string, unknown>) =>
+  t.query(makeFunctionReference<"query", Record<string, unknown>, unknown>(name), args);
+
+const StatusSchema = Schema.Struct({ status: Schema.String });
+const RegisteredSchema = Schema.Struct({
+  status: Schema.Literal("registered"),
+  machine: Schema.Struct({ warmKeys: Schema.Array(Schema.String) }),
+});
+const WatchedSchema = Schema.Struct({
+  status: Schema.Literal("assigned"),
+  tasks: Schema.Array(Schema.Struct({ taskId: Schema.String })),
+});
+
+const modules = {
+  "/convex/_generated/api.js": () => import("../src/component/_generated/api"),
+  "/convex/_generated/server.js": () => import("../src/component/_generated/server"),
+  "/convex/connection.ts": () => import("../src/component/connection"),
+  "/convex/connector.ts": () => import("../src/component/connector"),
+  "/convex/machines.ts": () => import("../src/component/machines"),
+  "/convex/pools.ts": () => import("../src/component/pools"),
+  "/convex/tasks.ts": () => import("../src/component/tasks"),
+  "/convex/workpool.ts": () => import("../src/component/workpool"),
+};
+
+const makeTest = () => convexTest(schema, modules);
+
+const baseCapabilities = {
+  workflows: ["skill-refinement@1.0.0"],
+  models: [{ provider: "google", model: "gemini-4-neon" }],
+  tools: ["bun", "git"],
+  labels: { arch: "arm64" },
+};
+
+const gpuCapabilities = {
+  workflows: ["skill-refinement@1.0.0", "vision@1.0.0"],
+  models: [{ provider: "anthropic", model: "claude-opus-4-6" }],
+  tools: ["bun", "cuda"],
+  labels: { arch: "x86_64", gpu: "true" },
+};
+
+describe("workpool Convex component engine", () => {
+  test("multi-device isolation and slow heartbeat renewal update only each device's own row", async () => {
+    const t = makeTest();
+    const t0 = 1_000_000;
+
+    await t.mutation(api.workpool.createPool, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      heartbeatTtlMs: 180_000,
+      claimTimeoutMs: 20_000,
+      defaultLeaseMs: 120_000,
+      now: t0,
+    });
+
+    const laptop = await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      hostKind: "local",
+      maxConcurrent: 2,
+      capabilities: baseCapabilities,
+      now: t0,
+    });
+    const pod = await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "k8s-pod-1",
+      ownerHolder: "pool:skill-refinement:pod-1",
+      hostKind: "kubernetes",
+      maxConcurrent: 4,
+      capabilities: gpuCapabilities,
+      now: t0 + 1_000,
+    });
+
+    expect(laptop.machine.lastHeartbeatAt).toBe(t0);
+    expect(laptop.machine.expiresAt).toBe(t0 + 180_000);
+    expect(pod.machine.lastHeartbeatAt).toBe(t0 + 1_000);
+    expect(pod.machine.expiresAt).toBe(t0 + 181_000);
+
+    // Slow heartbeat after 60s straightforwardly renews only the calling device's timestamps.
+    const t1 = t0 + 60_000;
+    const beat = await t.mutation(api.workpool.heartbeatMachine, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      now: t1,
+    });
+
+    expect(beat.machine.lastHeartbeatAt).toBe(t1);
+    expect(beat.machine.expiresAt).toBe(t1 + 180_000);
+
+    // Pod's isolated row was untouched by laptop's heartbeat.
+    const podAfter = await t.query(api.workpool.getMachine, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "k8s-pod-1",
+    });
+    expect(podAfter.status).toBe("found");
+    if (podAfter.status === "found") {
+      expect(podAfter.resource.lastHeartbeatAt).toBe(t0 + 1_000);
+      expect(podAfter.resource.expiresAt).toBe(t0 + 181_000);
+    }
+  });
+
+  test("reactive assignment on enqueue, watch, claim, renewLease, and immediate next dispatch on complete", async () => {
+    const t = makeTest();
+    const t0 = 2_000_000;
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0,
+    });
+
+    // Enqueue 2 tasks for a 1-slot device: task-1 assigns immediately, task-2 stays queued.
+    const first = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "skill-refinement",
+        taskId: "task-1",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "flow-1",
+        payload: JSON.stringify({ slug: "a" }),
+        requirements: { workflow: "skill-refinement@1.0.0", tools: ["bun"] },
+      },
+      now: t0 + 100,
+    });
+    const second = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "skill-refinement",
+        taskId: "task-2",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "flow-2",
+        payload: JSON.stringify({ slug: "b" }),
+        requirements: { workflow: "skill-refinement@1.0.0", tools: ["bun"] },
+      },
+      now: t0 + 200,
+    });
+
+    expect(first.task.status).toBe("assigned");
+    expect(Option.fromNullOr(first.task.assignedDeviceId)).toEqual(Option.some("macbook-pro-1"));
+    expect(Option.fromNullOr(first.task.claimDeadlineAt)).toEqual(Option.some(t0 + 100 + 20_000));
+    expect(second.task.status).toBe("queued");
+    expect(Option.fromNullOr(second.task.assignedDeviceId)).toEqual(Option.none());
+
+    // O(1) indexed watch query returns strictly task-1 for macbook-pro-1.
+    const watched = await t.query(api.workpool.watchTasks, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+    });
+    expect(watched.map((item) => item.taskId)).toEqual(["task-1"]);
+
+    // Claim task-1 -> status running, watch list becomes empty.
+    const claimed = await t.mutation(api.workpool.claimTask, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      taskId: "task-1",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      leaseMs: 60_000,
+      now: t0 + 500,
+    });
+    expect(claimed.status).toBe("claimed");
+    if (claimed.status === "claimed") {
+      expect(claimed.task.status).toBe("running");
+      expect(Option.fromNullOr(claimed.task.leaseDeadlineAt)).toEqual(Option.some(t0 + 60_500));
+    }
+
+    const watchedWhileRunning = await t.query(api.workpool.watchTasks, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+    });
+    expect(watchedWhileRunning).toEqual([]);
+
+    // Renew active step lease before expiry.
+    const renewed = await t.mutation(api.workpool.renewLease, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      taskId: "task-1",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      leaseMs: 90_000,
+      now: t0 + 30_000,
+    });
+    expect(renewed.status).toBe("renewed");
+    if (renewed.status === "renewed") {
+      expect(Option.fromNullOr(renewed.task.leaseDeadlineAt)).toEqual(Option.some(t0 + 120_000));
+    }
+
+    // Completing task-1 immediately assigns queued task-2 to the freed device in the same transaction.
+    const completed = await t.mutation(api.workpool.completeTask, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      taskId: "task-1",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      outcome: { endState: "done", output: JSON.stringify({ ok: true }) },
+      now: t0 + 40_000,
+    });
+    expect(completed.task.status).toBe("completed");
+    expect(Option.fromNullOr(completed.nextAssignedTaskId)).toEqual(Option.some("task-2"));
+
+    const watchedNext = await t.query(api.workpool.watchTasks, {
+      organization: "chaine",
+      pool: "skill-refinement",
+      deviceId: "macbook-pro-1",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+    });
+    expect(watchedNext.map((item) => item.taskId)).toEqual(["task-2"]);
+  });
+
+  test("capability matching routes tasks only to compatible devices and assigns on late registration", async () => {
+    const t = makeTest();
+    const t0 = 3_000_000;
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "mixed",
+      deviceId: "cpu-laptop",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      hostKind: "local",
+      maxConcurrent: 2,
+      capabilities: baseCapabilities,
+      now: t0,
+    });
+
+    // Enqueue a GPU-only task: cpu-laptop does not match, so it stays queued.
+    const gpuTask = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "mixed",
+        taskId: "gpu-task-1",
+        workflow: "vision",
+        step: "render",
+        flowId: "flow-gpu",
+        requirements: {
+          workflow: "vision@1.0.0",
+          model: { provider: "anthropic", model: "claude-opus-4-6" },
+          tools: ["cuda"],
+          labels: { gpu: "true" },
+        },
+      },
+      now: t0 + 100,
+    });
+    expect(gpuTask.task.status).toBe("queued");
+    expect(Option.fromNullOr(gpuTask.task.assignedDeviceId)).toEqual(Option.none());
+
+    // When a GPU pod registers, it immediately receives the waiting GPU task.
+    const podReg = await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "mixed",
+      deviceId: "k8s-gpu-1",
+      ownerHolder: "pool:mixed:k8s-gpu-1",
+      hostKind: "kubernetes",
+      maxConcurrent: 2,
+      capabilities: gpuCapabilities,
+      now: t0 + 2_000,
+    });
+    expect(podReg.assignedTaskIds).toEqual(["gpu-task-1"]);
+    expect(podReg.machine.assignedCount).toBe(1);
+  });
+
+  test("claim-timeout and dead-worker lease-expiry failover reassign tasks and mark dead machines offline", async () => {
+    const t = makeTest();
+    const t0 = 4_000_000;
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "failover",
+      deviceId: "worker-a",
+      ownerHolder: "pool:failover:a",
+      hostKind: "kubernetes",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0,
+    });
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "failover",
+      deviceId: "worker-b",
+      ownerHolder: "pool:failover:b",
+      hostKind: "kubernetes",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0 + 10,
+    });
+
+    // Task 1 assigns to worker-b (fresher heartbeat), never gets claimed, expires at +20_000ms.
+    const enq = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "failover",
+        taskId: "failover-task",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "flow-failover",
+        claimTimeoutMs: 20_000,
+        leaseMs: 30_000,
+        maxAttempts: 3,
+      },
+      now: t0 + 100,
+    });
+    expect(Option.fromNullOr(enq.task.assignedDeviceId)).toEqual(Option.some("worker-b"));
+
+    // Sweep after claim deadline: worker-b marked offline with assignedCount clamped to 0; task reassigned to worker-a!
+    const claimSweep = await t.mutation(api.workpool.reassignExpired, {
+      organization: "chaine",
+      pool: "failover",
+      now: t0 + 25_000,
+    });
+    expect(claimSweep.expiredClaims).toBe(1);
+    expect(claimSweep.reassigned).toBe(1);
+
+    const workerBAfter = await t.query(api.workpool.getMachine, {
+      organization: "chaine",
+      pool: "failover",
+      deviceId: "worker-b",
+    });
+    expect(workerBAfter.status).toBe("found");
+    if (workerBAfter.status === "found") {
+      expect(workerBAfter.resource.status).toBe("offline");
+      expect(workerBAfter.resource.assignedCount).toBe(0);
+    }
+
+    const taskAfterClaimSweep = await t.query(api.workpool.getTask, {
+      organization: "chaine",
+      pool: "failover",
+      taskId: "failover-task",
+    });
+    expect(taskAfterClaimSweep.status).toBe("found");
+    if (taskAfterClaimSweep.status === "found") {
+      expect(taskAfterClaimSweep.resource.status).toBe("assigned");
+      expect(Option.fromNullOr(taskAfterClaimSweep.resource.assignedDeviceId)).toEqual(Option.some("worker-a"));
+      expect(taskAfterClaimSweep.resource.attempt).toBe(2);
+    }
+
+    // worker-a claims the task, then crashes mid-step; worker-c comes online.
+    await t.mutation(api.workpool.claimTask, {
+      organization: "chaine",
+      pool: "failover",
+      taskId: "failover-task",
+      deviceId: "worker-a",
+      ownerHolder: "pool:failover:a",
+      now: t0 + 26_000,
+    });
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "failover",
+      deviceId: "worker-c",
+      ownerHolder: "pool:failover:c",
+      hostKind: "kubernetes",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0 + 30_000,
+    });
+
+    // Sweep after lease deadline (t0 + 26_000 + 30_000 = t0 + 56_000): worker-a marked offline, task reassigned to worker-c!
+    const leaseSweep = await t.mutation(api.workpool.reassignExpired, {
+      organization: "chaine",
+      pool: "failover",
+      now: t0 + 60_000,
+    });
+    expect(leaseSweep.expiredLeases).toBe(1);
+    expect(leaseSweep.reassigned).toBe(1);
+
+    const workerAAfter = await t.query(api.workpool.getMachine, {
+      organization: "chaine",
+      pool: "failover",
+      deviceId: "worker-a",
+    });
+    expect(workerAAfter.status).toBe("found");
+    if (workerAAfter.status === "found") {
+      expect(workerAAfter.resource.status).toBe("offline");
+      expect(workerAAfter.resource.activeCount).toBe(0);
+    }
+
+    const taskAfterLeaseSweep = await t.query(api.workpool.getTask, {
+      organization: "chaine",
+      pool: "failover",
+      taskId: "failover-task",
+    });
+    expect(taskAfterLeaseSweep.status).toBe("found");
+    if (taskAfterLeaseSweep.status === "found") {
+      expect(taskAfterLeaseSweep.resource.status).toBe("assigned");
+      expect(Option.fromNullOr(taskAfterLeaseSweep.resource.assignedDeviceId)).toEqual(Option.some("worker-c"));
+      expect(taskAfterLeaseSweep.resource.attempt).toBe(3);
+    }
+  });
+
+  test("drain stops new assignments and unregister reassigns unacknowledged tasks", async () => {
+    const t = makeTest();
+    const t0 = 5_000_000;
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "graceful",
+      deviceId: "pod-1",
+      ownerHolder: "pool:graceful:1",
+      hostKind: "kubernetes",
+      maxConcurrent: 2,
+      capabilities: baseCapabilities,
+      now: t0,
+    });
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "graceful",
+      deviceId: "pod-2",
+      ownerHolder: "pool:graceful:2",
+      hostKind: "kubernetes",
+      maxConcurrent: 2,
+      capabilities: baseCapabilities,
+      now: t0 - 1_000,
+    });
+
+    await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "graceful",
+        taskId: "t-unclaimed",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "flow-u",
+      },
+      now: t0 + 100,
+    });
+
+    const drained = await t.mutation(api.workpool.drainMachine, {
+      organization: "chaine",
+      pool: "graceful",
+      deviceId: "pod-2",
+      ownerHolder: "pool:graceful:2",
+      now: t0 + 200,
+    });
+    expect(drained.status).toBe("draining");
+    expect(drained.hasFreeSlot).toBe(false);
+
+    // Bring pod-3 online and unregister pod-1 -> t-unclaimed immediately moves to pod-3!
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "graceful",
+      deviceId: "pod-3",
+      ownerHolder: "pool:graceful:3",
+      hostKind: "kubernetes",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0 + 300,
+    });
+
+    const unreg = await t.mutation(api.workpool.unregisterMachine, {
+      organization: "chaine",
+      pool: "graceful",
+      deviceId: "pod-1",
+      ownerHolder: "pool:graceful:1",
+      now: t0 + 400,
+    });
+    expect(unreg.machine.status).toBe("offline");
+    expect(unreg.reassignedTaskIds).toEqual(["t-unclaimed"]);
+
+    const moved = await t.query(api.workpool.getTask, {
+      organization: "chaine",
+      pool: "graceful",
+      taskId: "t-unclaimed",
+    });
+    expect(moved.status).toBe("found");
+    if (moved.status === "found") {
+      expect(Option.fromNullOr(moved.resource.assignedDeviceId)).toEqual(Option.some("pod-3"));
+    }
+  });
+
+  test("strictly refuses device spoofing across register, heartbeat, watch, claim, renewLease, complete, and fail", async () => {
+    const t = makeTest();
+    const t0 = 6_000_000;
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "secure",
+      deviceId: "laptop-alice",
+      ownerHolder: "user:alice",
+      accountId: "acct-alice",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0,
+    });
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "secure",
+      deviceId: "laptop-bob",
+      ownerHolder: "user:bob",
+      accountId: "acct-bob",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0 - 1_000,
+    });
+
+    await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "secure",
+        taskId: "secret-task",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "flow-sec",
+      },
+      now: t0 + 100,
+    });
+
+    // Bob cannot hijack Alice's deviceId on register, heartbeat, or watch.
+    await expect(
+      t.mutation(api.workpool.registerMachine, {
+        organization: "chaine",
+        pool: "secure",
+        deviceId: "laptop-alice",
+        ownerHolder: "user:bob",
+        accountId: "acct-bob",
+        hostKind: "local",
+        maxConcurrent: 1,
+        capabilities: baseCapabilities,
+        now: t0 + 200,
+      }),
+    ).rejects.toThrow(/not owned by this caller/);
+
+    await expect(
+      t.mutation(api.workpool.heartbeatMachine, {
+        organization: "chaine",
+        pool: "secure",
+        deviceId: "laptop-alice",
+        ownerHolder: "user:bob",
+        accountId: "acct-bob",
+        now: t0 + 200,
+      }),
+    ).rejects.toThrow(/not owned by this caller/);
+
+    await expect(
+      t.query(api.workpool.watchTasks, {
+        organization: "chaine",
+        pool: "secure",
+        deviceId: "laptop-alice",
+        ownerHolder: "user:bob",
+        accountId: "acct-bob",
+      }),
+    ).rejects.toThrow(/not owned by this caller/);
+
+    // Bob cannot claim Alice's task under his own deviceId or spoofing Alice's deviceId.
+    await expect(
+      t.mutation(api.workpool.claimTask, {
+        organization: "chaine",
+        pool: "secure",
+        taskId: "secret-task",
+        deviceId: "laptop-bob",
+        ownerHolder: "user:bob",
+        accountId: "acct-bob",
+        now: t0 + 300,
+      }),
+    ).rejects.toThrow(/not assigned to device/);
+
+    await expect(
+      t.mutation(api.workpool.claimTask, {
+        organization: "chaine",
+        pool: "secure",
+        taskId: "secret-task",
+        deviceId: "laptop-alice",
+        ownerHolder: "user:bob",
+        accountId: "acct-bob",
+        now: t0 + 300,
+      }),
+    ).rejects.toThrow(/not assigned to device/);
+
+    // Alice claims her own task cleanly; Bob still cannot renewLease, complete, or fail it.
+    const claimed = await t.mutation(api.workpool.claimTask, {
+      organization: "chaine",
+      pool: "secure",
+      taskId: "secret-task",
+      deviceId: "laptop-alice",
+      ownerHolder: "user:alice",
+      accountId: "acct-alice",
+      now: t0 + 400,
+    });
+    expect(claimed.status).toBe("claimed");
+
+    await expect(
+      t.mutation(api.workpool.renewLease, {
+        organization: "chaine",
+        pool: "secure",
+        taskId: "secret-task",
+        deviceId: "laptop-alice",
+        ownerHolder: "user:alice",
+        accountId: "acct-spoofed",
+        now: t0 + 500,
+      }),
+    ).rejects.toThrow(/not assigned to device/);
+
+    await expect(
+      t.mutation(api.workpool.completeTask, {
+        organization: "chaine",
+        pool: "secure",
+        taskId: "secret-task",
+        deviceId: "laptop-alice",
+        ownerHolder: "user:bob",
+        accountId: "acct-alice",
+        outcome: { endState: "done" },
+        now: t0 + 600,
+      }),
+    ).rejects.toThrow(/not assigned to device/);
+
+    await expect(
+      t.mutation(api.workpool.failTask, {
+        organization: "chaine",
+        pool: "secure",
+        taskId: "secret-task",
+        deviceId: "laptop-bob",
+        ownerHolder: "user:bob",
+        accountId: "acct-bob",
+        error: "spoofed",
+        now: t0 + 600,
+      }),
+    ).rejects.toThrow(/not assigned to device/);
+  });
+
+  test("retryable fail requeues onto another peer and cancel frees the active slot for the next queued task", async () => {
+    const t = makeTest();
+    const t0 = 7_000_000;
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "retries",
+      deviceId: "dev-1",
+      ownerHolder: "h1",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0,
+    });
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "retries",
+      deviceId: "dev-2",
+      ownerHolder: "h2",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      now: t0 - 100,
+    });
+
+    const t1 = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: { pool: "retries", taskId: "retry-1", workflow: "skill-refinement", step: "draft", flowId: "f1", maxAttempts: 2 },
+      now: t0 + 100,
+    });
+    expect(Option.fromNullOr(t1.task.assignedDeviceId)).toEqual(Option.some("dev-1"));
+
+    await t.mutation(api.workpool.claimTask, {
+      organization: "chaine",
+      pool: "retries",
+      taskId: "retry-1",
+      deviceId: "dev-1",
+      ownerHolder: "h1",
+      now: t0 + 200,
+    });
+
+    // Retryable failure avoids failing device dev-1 and immediately assigns to dev-2.
+    const failed = await t.mutation(api.workpool.failTask, {
+      organization: "chaine",
+      pool: "retries",
+      taskId: "retry-1",
+      deviceId: "dev-1",
+      ownerHolder: "h1",
+      error: "transient API outage",
+      retryable: true,
+      now: t0 + 300,
+    });
+    expect(failed.status).toBe("requeued");
+    expect(Option.fromNullOr(failed.task.assignedDeviceId)).toEqual(Option.some("dev-2"));
+    expect(failed.task.attempt).toBe(2);
+
+    // Enqueue two more tasks so dev-1 fills and retry-3 waits; cancel retry-1 on dev-2 -> retry-3 assigns to dev-2!
+    await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: { pool: "retries", taskId: "retry-2", workflow: "skill-refinement", step: "draft", flowId: "f2" },
+      now: t0 + 400,
+    });
+    const t3 = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: { pool: "retries", taskId: "retry-3", workflow: "skill-refinement", step: "draft", flowId: "f3" },
+      now: t0 + 500,
+    });
+    expect(t3.task.status).toBe("queued");
+
+    const cancelled = await t.mutation(api.workpool.cancelTask, {
+      organization: "chaine",
+      pool: "retries",
+      taskId: "retry-1",
+      reason: "superseded",
+      now: t0 + 600,
+    });
+    expect(cancelled.task.status).toBe("cancelled");
+    expect(Option.fromNullOr(cancelled.nextAssignedTaskId)).toEqual(Option.some("retry-3"));
+  });
+
+  test("soft affinityKey prefers warm machines, caps warmKeys at MAX_WARM_KEYS, and falls back to cold eligible peers", async () => {
+    const t = makeTest();
+    const t0 = 7_500_000;
+
+    // Register warm-laptop first (older heartbeat, lexicographically after cold-pod) with 40 raw warmKeys,
+    // and cold-pod second (fresher heartbeat, 4 free slots, lexicographically earlier) so every non-affinity
+    // tie-breaker favors cold-pod!
+    const noisyKeys = ["", "repo:chaine", "repo:jive", "repo:chaine", ...Array.from({ length: 40 }, (_, i) => `repo:extra-${i}`)];
+    const warmReg = await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "affinity",
+      deviceId: "warm-laptop",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+      warmKeys: noisyKeys,
+      now: t0,
+    });
+    expect(warmReg.machine.warmKeys.length).toBe(MAX_WARM_KEYS);
+    expect(warmReg.machine.warmKeys.slice(0, 3)).toEqual(["repo:chaine", "repo:jive", "repo:extra-0"]);
+
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "affinity",
+      deviceId: "cold-pod",
+      ownerHolder: "pool:affinity:cold",
+      hostKind: "kubernetes",
+      maxConcurrent: 4,
+      capabilities: baseCapabilities,
+      now: t0 + 1_000,
+    });
+
+    // Task 1 with affinityKey "repo:chaine" routes to warm-laptop despite cold-pod having 4 free slots.
+    const t1 = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "affinity",
+        taskId: "aff-1",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "f-aff-1",
+        affinityKey: "repo:chaine",
+        requirements: { tools: ["bun"] },
+      },
+      now: t0 + 2_000,
+    });
+    expect(Option.fromNullOr(t1.task.affinityKey)).toEqual(Option.some("repo:chaine"));
+    expect(Option.fromNullOr(t1.task.assignedDeviceId)).toEqual(Option.some("warm-laptop"));
+
+    // warm-laptop is now full (1/1): Task 2 with the same affinityKey falls back seamlessly to cold-pod.
+    const t2 = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "affinity",
+        taskId: "aff-2",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "f-aff-2",
+        affinityKey: "repo:chaine",
+        requirements: { tools: ["bun"] },
+      },
+      now: t0 + 3_000,
+    });
+    expect(Option.fromNullOr(t2.task.assignedDeviceId)).toEqual(Option.some("cold-pod"));
+
+    // Heartbeat without warmKeys preserves warm-laptop's warmKeys; heartbeat with warmKeys replaces & caps them.
+    const beatKeep = await t.mutation(api.workpool.heartbeatMachine, {
+      organization: "chaine",
+      pool: "affinity",
+      deviceId: "warm-laptop",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      now: t0 + 60_000,
+    });
+    expect(beatKeep.machine.warmKeys.length).toBe(MAX_WARM_KEYS);
+    expect(Option.fromUndefinedOr(beatKeep.machine.warmKeys[0])).toEqual(Option.some("repo:chaine"));
+
+    const beatReplace = await t.mutation(api.workpool.heartbeatMachine, {
+      organization: "chaine",
+      pool: "affinity",
+      deviceId: "cold-pod",
+      ownerHolder: "pool:affinity:cold",
+      warmKeys: ["repo:new-cache", "repo:new-cache"],
+      now: t0 + 61_000,
+    });
+    expect(beatReplace.machine.warmKeys).toEqual(["repo:new-cache"]);
+
+    // Hard capability requirement overrides soft affinity: register GPU peer with no warmKeys and enqueue GPU task with warm-laptop's affinityKey.
+    await t.mutation(api.workpool.registerMachine, {
+      organization: "chaine",
+      pool: "affinity",
+      deviceId: "gpu-cold",
+      ownerHolder: "pool:affinity:gpu",
+      hostKind: "kubernetes",
+      maxConcurrent: 1,
+      capabilities: gpuCapabilities,
+      now: t0 + 62_000,
+    });
+    const gpuTask = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "affinity",
+        taskId: "aff-gpu",
+        workflow: "vision",
+        step: "render",
+        flowId: "f-aff-gpu",
+        affinityKey: "repo:chaine",
+        requirements: { tools: ["cuda"] },
+      },
+      now: t0 + 63_000,
+    });
+    expect(Option.fromNullOr(gpuTask.task.assignedDeviceId)).toEqual(Option.some("gpu-cold"));
+
+    // Offline fallback: unregister warm-laptop and enqueue another "repo:chaine" task -> routes to cold-pod.
+    await t.mutation(api.workpool.unregisterMachine, {
+      organization: "chaine",
+      pool: "affinity",
+      deviceId: "warm-laptop",
+      ownerHolder: "user:alex",
+      accountId: "acct-alex",
+      now: t0 + 64_000,
+    });
+    const t3 = await t.mutation(api.workpool.enqueueTask, {
+      organization: "chaine",
+      spec: {
+        pool: "affinity",
+        taskId: "aff-3",
+        workflow: "skill-refinement",
+        step: "draft",
+        flowId: "f-aff-3",
+        affinityKey: "repo:chaine",
+      },
+      now: t0 + 65_000,
+    });
+    expect(Option.fromNullOr(t3.task.assignedDeviceId)).toEqual(Option.some("cold-pod"));
+  });
+
+  test("org-local connector (auth: none) compiles native mutations/query and enforces grants & device ownership without CONNECTION_KEY", async () => {
+    expect(workpoolConvexIdentity.signIn).toEqual({ _tag: "None" });
+    expect("isMutation" in machinesModule.register).toBe(true);
+    expect("isMutation" in machinesModule.heartbeat).toBe(true);
+    expect("isMutation" in machinesModule.drain).toBe(true);
+    expect("isMutation" in machinesModule.unregister).toBe(true);
+    expect("isMutation" in tasksModule.enqueue).toBe(true);
+    expect("isQuery" in tasksModule.watch).toBe(true);
+    expect("isMutation" in tasksModule.claim).toBe(true);
+    expect("isMutation" in tasksModule.renewLease).toBe(true);
+    expect("isMutation" in tasksModule.complete).toBe(true);
+    expect("isMutation" in tasksModule.fail).toBe(true);
+    expect("isMutation" in tasksModule.cancel).toBe(true);
+    expect("isMutation" in tasksModule.reassignExpired).toBe(true);
+
+    const maybePreviousKey = Option.fromUndefinedOr(process.env["CONNECTION_KEY"]);
+    delete process.env["CONNECTION_KEY"];
+    try {
+      const t = makeTest();
+      const connected = await t.action(api.connection.connect, {
+        organization: "chaine",
+        reach: ["*"],
+        blob: "",
+        requested: [
+          { provider: "workpool", resourceType: "pool" },
+          { provider: "workpool", resourceType: "machine" },
+          { provider: "workpool", resourceType: "task" },
+        ],
+      });
+      expect(connected).toMatchObject({ status: "connected" });
+      if (connected.status !== "connected") return;
+      const conn = connected.connection;
+
+      // Grant admin only administer on pool; workflow only enqueue on task; workers only work on machine & task.
+      await t.mutation(api.connection.allow, {
+        connection: conn,
+        organization: "chaine",
+        holder: "admin:alex",
+        grants: [{ resourceType: "pool", instance: "prod", permission: "administer" }],
+      });
+      await t.mutation(api.connection.allow, {
+        connection: conn,
+        organization: "chaine",
+        holder: "workflow:skill-refinement",
+        grants: [{ resourceType: "task", instance: "prod", permission: "enqueue" }],
+      });
+      for (const workerHolder of ["worker:pod-1", "worker:pod-2"]) {
+        await t.mutation(api.connection.allow, {
+          connection: conn,
+          organization: "chaine",
+          holder: workerHolder,
+          grants: [
+            { resourceType: "machine", instance: "prod", permission: "work" },
+            { resourceType: "machine", instance: "*", permission: "work" },
+            { resourceType: "task", instance: "prod", permission: "work" },
+            { resourceType: "task", instance: "*", permission: "work" },
+          ],
+        });
+      }
+
+      // Worker CANNOT create a pool or enqueue a task.
+      const workerPoolAttempt = await t.action(api.pools.create, {
+        connection: conn,
+        caller: { holder: "worker:pod-1", organization: "chaine" },
+        spec: { pool: "prod" },
+      });
+      expect(workerPoolAttempt.status).toBe("refused");
+
+      const workerEnqueueAttempt = Schema.decodeUnknownSync(StatusSchema)(
+        await callMutation(t, "tasks:enqueue", {
+          connection: conn,
+          caller: { holder: "worker:pod-1", organization: "chaine" },
+          id: "prod",
+          spec: { pool: "prod", taskId: "illegal", workflow: "w", step: "s", flowId: "f" },
+        }),
+      );
+      expect(workerEnqueueAttempt.status).toBe("refused");
+
+      // Workflow CANNOT watch tasks.
+      const workflowWatchAttempt = Schema.decodeUnknownSync(StatusSchema)(
+        await callQuery(t, "tasks:watch", {
+          connection: conn,
+          caller: { holder: "workflow:skill-refinement", organization: "chaine" },
+          id: "prod",
+          deviceId: "pod-1",
+        }),
+      );
+      expect(workflowWatchAttempt.status).toBe("refused");
+
+      // Admin creates pool, worker registers via native mutation, workflow enqueues via native mutation, worker watches via native query & claims & completes!
+      const createdPool = await t.action(api.pools.create, {
+        connection: conn,
+        caller: { holder: "admin:alex", organization: "chaine" },
+        spec: { pool: "prod", claimTimeoutMs: 20_000, heartbeatTtlMs: 180_000 },
+      });
+      expect(createdPool.status).toBe("ready");
+
+      const registered = Schema.decodeUnknownSync(RegisteredSchema)(
+        await callMutation(t, "machines:register", {
+          connection: conn,
+          caller: { holder: "worker:pod-1", organization: "chaine" },
+          id: "prod",
+          deviceId: "pod-1",
+          hostKind: "kubernetes",
+          maxConcurrent: 1,
+          capabilities: baseCapabilities,
+          warmKeys: ["repo:chaine"],
+        }),
+      );
+      expect(registered.machine.warmKeys).toEqual(["repo:chaine"]);
+
+      const enqueued = Schema.decodeUnknownSync(StatusSchema)(
+        await callMutation(t, "tasks:enqueue", {
+          connection: conn,
+          caller: { holder: "workflow:skill-refinement", organization: "chaine" },
+          id: "prod",
+          spec: { pool: "prod", taskId: "job-1", workflow: "skill-refinement", step: "draft", flowId: "flow-1", affinityKey: "repo:chaine" },
+        }),
+      );
+      expect(enqueued.status).toBe("enqueued");
+
+      // Device spoofing through the native connector endpoints is strictly refused.
+      const spoofedWatch = Schema.decodeUnknownSync(StatusSchema)(
+        await callQuery(t, "tasks:watch", {
+          connection: conn,
+          caller: { holder: "worker:pod-2", organization: "chaine" },
+          id: "prod",
+          deviceId: "pod-1",
+        }),
+      );
+      expect(spoofedWatch.status).toBe("refused");
+
+      const spoofedClaim = Schema.decodeUnknownSync(StatusSchema)(
+        await callMutation(t, "tasks:claim", {
+          connection: conn,
+          caller: { holder: "worker:pod-2", organization: "chaine" },
+          id: "prod/job-1",
+          deviceId: "pod-1",
+        }),
+      );
+      expect(spoofedClaim.status).toBe("refused");
+
+      const watched = Schema.decodeUnknownSync(WatchedSchema)(
+        await callQuery(t, "tasks:watch", {
+          connection: conn,
+          caller: { holder: "worker:pod-1", organization: "chaine" },
+          id: "prod",
+          deviceId: "pod-1",
+        }),
+      );
+      expect(watched.tasks.map((task) => task.taskId)).toEqual(["job-1"]);
+
+      const claimed = Schema.decodeUnknownSync(StatusSchema)(
+        await callMutation(t, "tasks:claim", {
+          connection: conn,
+          caller: { holder: "worker:pod-1", organization: "chaine" },
+          id: "prod/job-1",
+          deviceId: "pod-1",
+        }),
+      );
+      expect(claimed.status).toBe("claimed");
+
+      const completed = Schema.decodeUnknownSync(StatusSchema)(
+        await callMutation(t, "tasks:complete", {
+          connection: conn,
+          caller: { holder: "worker:pod-1", organization: "chaine" },
+          id: "prod/job-1",
+          deviceId: "pod-1",
+          outcome: { endState: "done" },
+        }),
+      );
+      expect(completed.status).toBe("completed");
+    } finally {
+      Option.match(maybePreviousKey, {
+        onNone: () => {
+          delete process.env["CONNECTION_KEY"];
+        },
+        onSome: (previous) => {
+          process.env["CONNECTION_KEY"] = previous;
+        },
+      });
+    }
+  });
+});
