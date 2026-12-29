@@ -2,11 +2,11 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-workpool-convex",
   "description": "Default Convex-native Jive connector implementing jive-resource-provider-workpool: isolated per-device machine registration, slow heartbeats, reactive O(1) per-device task watching, and deterministic ACID task assignment with claim-timeout and lease failover.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-connector cicd get-config",
+    "jive:cicd:build:plan": "jive-connector cicd build-plan",
     "jive:cicd:build": "jive-connector cicd build",
     "jive:cicd:audit": "jive-connector cicd audit",
     "jive:cicd:deploy:plan": "jive-connector cicd deploy-plan",
@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "effect": "4.2.2",
-    "jive-abstract-connector": "0.20.0",
+    "jive-abstract-connector": "0.25.0",
     "jive-resource-provider-workpool": "0.2.0"
   },
   "peerDependencies": {
@@ -29,23 +29,5 @@
     "convex-test": "0.0.75",
     "typescript": "^5.9.3"
   },
-  "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
-    }
-  }
+  "jive": {}
 }
