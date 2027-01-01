@@ -5,6 +5,7 @@ import { Option, Schema } from "effect";
 import { AFFINITY_STARVATION_GUARD_MS, MAX_WARM_KEYS } from "jive-resource-provider-workpool";
 import { api } from "../src/component/_generated/api";
 import * as machinesModule from "../src/component/machines";
+import * as poolsModule from "../src/component/pools";
 import schema from "../src/component/schema";
 import * as tasksModule from "../src/component/tasks";
 import { workpoolConvexIdentity } from "../src/identity";
@@ -875,8 +876,11 @@ describe("workpool Convex component engine", () => {
     expect(Option.fromNullOr(t3.task.assignedDeviceId)).toEqual(Option.some("cold-pod"));
   });
 
-  test("org-local connector (auth: none) compiles native mutations/query and enforces grants & device ownership without CONNECTION_KEY", async () => {
+  test("org-local connector compiles native mutations/query and enforces org, reach, ownership, resolve, and clearGrants without CONNECTION_KEY", async () => {
     expect(workpoolConvexIdentity.signIn).toEqual({ _tag: "None" });
+    expect("isAction" in poolsModule.resolve).toBe(true);
+    expect("isAction" in machinesModule.resolve).toBe(true);
+    expect("isAction" in tasksModule.resolve).toBe(true);
     expect("isMutation" in machinesModule.register).toBe(true);
     expect("isMutation" in machinesModule.heartbeat).toBe(true);
     expect("isMutation" in machinesModule.drain).toBe(true);
@@ -894,9 +898,12 @@ describe("workpool Convex component engine", () => {
     delete process.env["CONNECTION_KEY"];
     try {
       const t = makeTest();
+      expect(await t.query(api.connection.options, {})).toEqual([]);
+      expect(await t.query(api.connection.setupSteps, {})).toEqual([]);
+
       const connected = await t.action(api.connection.connect, {
         organization: "chaine",
-        reach: ["*"],
+        reach: ["prod"],
         blob: "",
         requested: [
           { provider: "workpool", resourceType: "pool" },
@@ -908,66 +915,46 @@ describe("workpool Convex component engine", () => {
       if (connected.status !== "connected") return;
       const conn = connected.connection;
 
-      // Grant admin only administer on pool; workflow only enqueue on task; workers only work on machine & task.
-      await t.mutation(api.connection.allow, {
+      // Cross-organization and out-of-reach calls are strictly refused across action, mutation, and query endpoints.
+      const crossOrgPoolAttempt = await t.action(api.pools.create, {
         connection: conn,
-        organization: "chaine",
-        holder: "admin:alex",
-        grants: [{ resourceType: "pool", instance: "prod", permission: "administer" }],
-      });
-      await t.mutation(api.connection.allow, {
-        connection: conn,
-        organization: "chaine",
-        holder: "workflow:skill-refinement",
-        grants: [{ resourceType: "task", instance: "prod", permission: "enqueue" }],
-      });
-      for (const workerHolder of ["worker:pod-1", "worker:pod-2"]) {
-        await t.mutation(api.connection.allow, {
-          connection: conn,
-          organization: "chaine",
-          holder: workerHolder,
-          grants: [
-            { resourceType: "machine", instance: "prod", permission: "work" },
-            { resourceType: "machine", instance: "*", permission: "work" },
-            { resourceType: "task", instance: "prod", permission: "work" },
-            { resourceType: "task", instance: "*", permission: "work" },
-          ],
-        });
-      }
-
-      // Worker CANNOT create a pool or enqueue a task.
-      const workerPoolAttempt = await t.action(api.pools.create, {
-        connection: conn,
-        caller: { holder: "worker:pod-1", organization: "chaine" },
+        organization: "other-org",
         spec: { pool: "prod" },
       });
-      expect(workerPoolAttempt.status).toBe("refused");
+      expect(crossOrgPoolAttempt.status).toBe("refused");
 
-      const workerEnqueueAttempt = Schema.decodeUnknownSync(StatusSchema)(
+      const outOfReachPoolAttempt = await t.action(api.pools.create, {
+        connection: conn,
+        organization: "chaine",
+        spec: { pool: "staging" },
+      });
+      expect(outOfReachPoolAttempt.status).toBe("refused");
+
+      const outOfReachEnqueueAttempt = Schema.decodeUnknownSync(StatusSchema)(
         await callMutation(t, "tasks:enqueue", {
           connection: conn,
-          caller: { holder: "worker:pod-1", organization: "chaine" },
-          id: "prod",
-          spec: { pool: "prod", taskId: "illegal", workflow: "w", step: "s", flowId: "f" },
+          organization: "chaine",
+          id: "staging",
+          spec: { pool: "staging", taskId: "illegal", workflow: "w", step: "s", flowId: "f" },
         }),
       );
-      expect(workerEnqueueAttempt.status).toBe("refused");
+      expect(outOfReachEnqueueAttempt.status).toBe("refused");
 
-      // Workflow CANNOT watch tasks.
-      const workflowWatchAttempt = Schema.decodeUnknownSync(StatusSchema)(
+      const crossOrgWatchAttempt = Schema.decodeUnknownSync(StatusSchema)(
         await callQuery(t, "tasks:watch", {
           connection: conn,
-          caller: { holder: "workflow:skill-refinement", organization: "chaine" },
+          organization: "other-org",
           id: "prod",
           deviceId: "pod-1",
+          accountId: "acct-pod-1",
         }),
       );
-      expect(workflowWatchAttempt.status).toBe("refused");
+      expect(crossOrgWatchAttempt.status).toBe("refused");
 
-      // Admin creates pool, worker registers via native mutation, workflow enqueues via native mutation, worker watches via native query & claims & completes!
+      // Create pool, register worker via native mutation, enqueue via native mutation, watch via native query, claim & complete!
       const createdPool = await t.action(api.pools.create, {
         connection: conn,
-        caller: { holder: "admin:alex", organization: "chaine" },
+        organization: "chaine",
         spec: { pool: "prod", claimTimeoutMs: 20_000, heartbeatTtlMs: 180_000 },
       });
       expect(createdPool.status).toBe("ready");
@@ -975,9 +962,10 @@ describe("workpool Convex component engine", () => {
       const registered = Schema.decodeUnknownSync(RegisteredSchema)(
         await callMutation(t, "machines:register", {
           connection: conn,
-          caller: { holder: "worker:pod-1", organization: "chaine" },
+          organization: "chaine",
           id: "prod",
           deviceId: "pod-1",
+          accountId: "acct-pod-1",
           hostKind: "kubernetes",
           maxConcurrent: 1,
           capabilities: baseCapabilities,
@@ -989,20 +977,37 @@ describe("workpool Convex component engine", () => {
       const enqueued = Schema.decodeUnknownSync(StatusSchema)(
         await callMutation(t, "tasks:enqueue", {
           connection: conn,
-          caller: { holder: "workflow:skill-refinement", organization: "chaine" },
+          organization: "chaine",
           id: "prod",
           spec: { pool: "prod", taskId: "job-1", workflow: "skill-refinement", step: "draft", flowId: "flow-1", affinityKey: "repo:chaine" },
         }),
       );
       expect(enqueued.status).toBe("enqueued");
 
-      // Device spoofing through the native connector endpoints is strictly refused.
+      // Resolve canonical immutable IDs for pool, machine, and task, and refuse cross-org/out-of-reach resolves.
+      expect(await t.action(api.pools.resolve, { connection: conn, organization: "chaine", name: "prod" })).toEqual({
+        status: "resolved",
+        immutableId: "prod",
+      });
+      expect(await t.action(api.machines.resolve, { connection: conn, organization: "chaine", name: "prod/pod-1" })).toEqual({
+        status: "resolved",
+        immutableId: "prod/pod-1",
+      });
+      expect(await t.action(api.tasks.resolve, { connection: conn, organization: "chaine", name: "prod/job-1" })).toEqual({
+        status: "resolved",
+        immutableId: "prod/job-1",
+      });
+      expect(await t.action(api.pools.resolve, { connection: conn, organization: "other-org", name: "prod" })).toMatchObject({ status: "refused" });
+      expect(await t.action(api.pools.resolve, { connection: conn, organization: "chaine", name: "staging" })).toMatchObject({ status: "refused" });
+
+      // Account and device spoofing through the native connector endpoints are strictly refused.
       const spoofedWatch = Schema.decodeUnknownSync(StatusSchema)(
         await callQuery(t, "tasks:watch", {
           connection: conn,
-          caller: { holder: "worker:pod-2", organization: "chaine" },
+          organization: "chaine",
           id: "prod",
           deviceId: "pod-1",
+          accountId: "acct-pod-2",
         }),
       );
       expect(spoofedWatch.status).toBe("refused");
@@ -1010,19 +1015,32 @@ describe("workpool Convex component engine", () => {
       const spoofedClaim = Schema.decodeUnknownSync(StatusSchema)(
         await callMutation(t, "tasks:claim", {
           connection: conn,
-          caller: { holder: "worker:pod-2", organization: "chaine" },
+          organization: "chaine",
           id: "prod/job-1",
           deviceId: "pod-1",
+          accountId: "acct-pod-2",
         }),
       );
       expect(spoofedClaim.status).toBe("refused");
 
+      const spoofedDeviceClaim = Schema.decodeUnknownSync(StatusSchema)(
+        await callMutation(t, "tasks:claim", {
+          connection: conn,
+          organization: "chaine",
+          id: "prod/job-1",
+          deviceId: "pod-2",
+          accountId: "acct-pod-1",
+        }),
+      );
+      expect(spoofedDeviceClaim.status).toBe("refused");
+
       const watched = Schema.decodeUnknownSync(WatchedSchema)(
         await callQuery(t, "tasks:watch", {
           connection: conn,
-          caller: { holder: "worker:pod-1", organization: "chaine" },
+          organization: "chaine",
           id: "prod",
           deviceId: "pod-1",
+          accountId: "acct-pod-1",
         }),
       );
       expect(watched.tasks.map((task) => task.taskId)).toEqual(["job-1"]);
@@ -1030,9 +1048,10 @@ describe("workpool Convex component engine", () => {
       const claimed = Schema.decodeUnknownSync(StatusSchema)(
         await callMutation(t, "tasks:claim", {
           connection: conn,
-          caller: { holder: "worker:pod-1", organization: "chaine" },
+          organization: "chaine",
           id: "prod/job-1",
           deviceId: "pod-1",
+          accountId: "acct-pod-1",
         }),
       );
       expect(claimed.status).toBe("claimed");
@@ -1040,14 +1059,37 @@ describe("workpool Convex component engine", () => {
       const completed = Schema.decodeUnknownSync(StatusSchema)(
         await callMutation(t, "tasks:complete", {
           connection: conn,
-          caller: { holder: "worker:pod-1", organization: "chaine" },
+          organization: "chaine",
           id: "prod/job-1",
           deviceId: "pod-1",
+          accountId: "acct-pod-1",
           outcome: { endState: "done" },
           warmKeys: ["repo:chaine", "open-empires/aoe2-in-browser#main"],
         }),
       );
       expect(completed.status).toBe("completed");
+
+      // Legacy grants table drains in bounded batches via connection.clearGrants.
+      await t.run(async (ctx) => {
+        const maybeConnectionId = Option.fromNullOr(ctx.db.normalizeId("connections", conn));
+        if (Option.isNone(maybeConnectionId)) throw new Error("Expected stored connection id");
+        const connectionId = maybeConnectionId.value;
+        for (const instance of ["prod", "staging", "dev"]) {
+          await ctx.db.insert("grants", {
+            connection: connectionId,
+            holder: "worker:legacy",
+            organization: "chaine",
+            resourceType: "pool",
+            instance,
+            permission: "read",
+            names: "resource",
+          });
+        }
+      });
+
+      expect(await t.mutation(api.connection.clearGrants, { limit: 2 })).toEqual({ deleted: 2, done: false });
+      expect(await t.mutation(api.connection.clearGrants, { limit: 2 })).toEqual({ deleted: 1, done: true });
+      expect(await t.mutation(api.connection.clearGrants, {})).toEqual({ deleted: 0, done: true });
     } finally {
       Option.match(maybePreviousKey, {
         onNone: () => {

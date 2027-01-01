@@ -44,19 +44,19 @@ const opt = <Key extends string, Value>(key: Key, maybeValue: Option.Option<Valu
  * Default Convex-native org-local (`auth: "none"`) workpool connector system.
  *
  * Every custom write operation executes directly inside its Convex `mutation` transaction alongside the connector's
- * grant gate, and `task.watch` executes directly as a reactive O(1) indexed Convex `query` (`watchable: true`),
- * requiring zero external credentials or `CONNECTION_KEY`.
+ * organization, reach, and enabled-resource checks, and `task.watch` executes directly as a reactive O(1) indexed
+ * Convex `query` (`watchable: true`), requiring zero external credentials or `CONNECTION_KEY`.
  */
 export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpool], DataModel> = {
   auth: "none",
   system: workpoolConvexIdentity.system,
   resources: {
     pool: {
-      create: ({ ctx, caller, spec }) =>
+      create: ({ ctx, organization, spec }) =>
         Effect.map(
           runConvex(() =>
             ctx.runMutation(api.workpool.createPool, {
-              organization: caller.organization,
+              organization,
               pool: spec.pool,
               ...opt("heartbeatTtlMs", Option.fromUndefinedOr(spec.heartbeatTtlMs)),
               ...opt("claimTimeoutMs", Option.fromUndefinedOr(spec.claimTimeoutMs)),
@@ -65,33 +65,33 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
           ),
           (resource) => ({ status: "ready" as const, resource }),
         ),
-      get: ({ ctx, caller, parts }) => runConvex(() => ctx.runQuery(api.workpool.getPool, { organization: caller.organization, pool: part(parts, "pool") })),
-      list: ({ ctx, caller }) => runConvex(() => ctx.runQuery(api.workpool.listPools, { organization: caller.organization })),
-      update: ({ ctx, caller, parts, changes }) =>
+      get: ({ ctx, organization, parts }) => runConvex(() => ctx.runQuery(api.workpool.getPool, { organization, pool: part(parts, "pool") })),
+      list: ({ ctx, organization }) => runConvex(() => ctx.runQuery(api.workpool.listPools, { organization })),
+      update: ({ ctx, organization, parts, changes }) =>
         runConvex(() =>
           ctx.runMutation(api.workpool.updatePool, {
-            organization: caller.organization,
+            organization,
             pool: part(parts, "pool"),
             ...opt("heartbeatTtlMs", Option.fromUndefinedOr(changes.heartbeatTtlMs)),
             ...opt("claimTimeoutMs", Option.fromUndefinedOr(changes.claimTimeoutMs)),
             ...opt("defaultLeaseMs", Option.fromUndefinedOr(changes.defaultLeaseMs)),
           }),
         ),
-      remove: ({ ctx, caller, parts }) =>
+      remove: ({ ctx, organization, parts }) =>
         Effect.map(
-          runConvex(() => ctx.runMutation(api.workpool.removePool, { organization: caller.organization, pool: part(parts, "pool") })),
+          runConvex(() => ctx.runMutation(api.workpool.removePool, { organization, pool: part(parts, "pool") })),
           (removed) => (removed ? { status: "removed" as const } : { status: "missing" as const }),
         ),
     },
     machine: {
-      create: ({ ctx, caller, spec }) =>
+      create: ({ ctx, organization, spec }) =>
         Effect.map(
           runConvex(() =>
             ctx.runMutation(api.workpool.registerMachine, {
-              organization: caller.organization,
+              organization,
               pool: spec.pool,
               deviceId: spec.deviceId,
-              ownerHolder: caller.holder,
+              ownerHolder: organization,
               ...opt("accountId", Option.fromUndefinedOr(spec.accountId)),
               hostKind: spec.hostKind,
               maxConcurrent: spec.maxConcurrent,
@@ -101,27 +101,27 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
           ),
           ({ machine }) => ({ status: "ready" as const, resource: machine }),
         ),
-      get: ({ ctx, caller, parts }) =>
+      get: ({ ctx, organization, parts }) =>
         runConvex(() =>
           ctx.runQuery(api.workpool.getMachine, {
-            organization: caller.organization,
+            organization,
             pool: part(parts, "pool"),
             deviceId: part(parts, "deviceId"),
           }),
         ),
-      list: ({ ctx, caller, parent }) =>
+      list: ({ ctx, organization, parent }) =>
         runConvex(() =>
           ctx.runQuery(api.workpool.listMachines, {
-            organization: caller.organization,
+            organization,
             pool: parent.pool,
             ...opt("status", Option.fromUndefinedOr(parent.status)),
             ...opt("limit", Option.fromUndefinedOr(parent.limit)),
           }),
         ),
-      update: ({ ctx, caller, parts, changes }) =>
+      update: ({ ctx, organization, parts, changes }) =>
         runConvex(() =>
           ctx.runMutation(api.workpool.updateMachineAdmin, {
-            organization: caller.organization,
+            organization,
             pool: part(parts, "pool"),
             deviceId: part(parts, "deviceId"),
             ...opt("status", Option.fromUndefinedOr(changes.status)),
@@ -130,11 +130,11 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
             ...opt("warmKeys", Option.fromUndefinedOr(changes.warmKeys)),
           }),
         ),
-      remove: ({ ctx, caller, parts }) =>
+      remove: ({ ctx, organization, parts }) =>
         Effect.map(
           runConvex(() =>
             ctx.runMutation(api.workpool.removeMachineAdmin, {
-              organization: caller.organization,
+              organization,
               pool: part(parts, "pool"),
               deviceId: part(parts, "deviceId"),
             }),
@@ -145,10 +145,10 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         Effect.map(
           runConvex(() =>
             registerMachineInDb(input.ctx, {
-              organization: input.caller.organization,
+              organization: input.organization,
               pool: part(input.parts, "pool"),
               deviceId: input.deviceId,
-              ownerHolder: input.caller.holder,
+              ownerHolder: input.organization,
               maybeAccountId: Option.fromUndefinedOr(input.accountId),
               hostKind: input.hostKind,
               maxConcurrent: input.maxConcurrent,
@@ -163,10 +163,10 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         Effect.map(
           runConvex(() =>
             heartbeatMachineInDb(input.ctx, {
-              organization: input.caller.organization,
+              organization: input.organization,
               pool: part(input.parts, "pool"),
               deviceId: part(input.parts, "deviceId"),
-              ownerHolder: input.caller.holder,
+              ownerHolder: input.organization,
               maybeAccountId: Option.fromUndefinedOr(input.accountId),
               maybeHostKind: Option.fromUndefinedOr(input.hostKind),
               maybeMaxConcurrent: Option.fromUndefinedOr(input.maxConcurrent),
@@ -182,10 +182,10 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         Effect.map(
           runConvex(() =>
             drainMachineInDb(input.ctx, {
-              organization: input.caller.organization,
+              organization: input.organization,
               pool: part(input.parts, "pool"),
               deviceId: part(input.parts, "deviceId"),
-              ownerHolder: input.caller.holder,
+              ownerHolder: input.organization,
               maybeAccountId: Option.fromUndefinedOr(input.accountId),
               maybeNow: Option.none(),
             }),
@@ -196,10 +196,10 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         Effect.map(
           runConvex(() =>
             unregisterMachineInDb(input.ctx, {
-              organization: input.caller.organization,
+              organization: input.organization,
               pool: part(input.parts, "pool"),
               deviceId: part(input.parts, "deviceId"),
-              ownerHolder: input.caller.holder,
+              ownerHolder: input.organization,
               maybeAccountId: Option.fromUndefinedOr(input.accountId),
               maybeNow: Option.none(),
             }),
@@ -208,54 +208,54 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         ),
     },
     task: {
-      create: ({ ctx, caller, spec }) =>
+      create: ({ ctx, organization, spec }) =>
         Effect.map(
-          runConvex(() => ctx.runMutation(api.workpool.enqueueTask, { organization: caller.organization, spec })),
+          runConvex(() => ctx.runMutation(api.workpool.enqueueTask, { organization, spec })),
           ({ task }) => ({ status: "ready" as const, resource: task }),
         ),
-      get: ({ ctx, caller, parts }) =>
+      get: ({ ctx, organization, parts }) =>
         runConvex(() =>
           ctx.runQuery(api.workpool.getTask, {
-            organization: caller.organization,
+            organization,
             pool: part(parts, "pool"),
             taskId: part(parts, "taskId"),
           }),
         ),
-      list: ({ ctx, caller, parent }) =>
+      list: ({ ctx, organization, parent }) =>
         runConvex(() =>
           ctx.runQuery(api.workpool.listTasks, {
-            organization: caller.organization,
+            organization,
             pool: parent.pool,
             ...opt("status", Option.fromUndefinedOr(parent.status)),
             ...opt("limit", Option.fromUndefinedOr(parent.limit)),
           }),
         ),
-      update: ({ ctx, caller, parts, changes }) =>
+      update: ({ ctx, organization, parts, changes }) =>
         runConvex(() =>
           ctx.runMutation(api.workpool.updateTaskAdmin, {
-            organization: caller.organization,
+            organization,
             pool: part(parts, "pool"),
             taskId: part(parts, "taskId"),
             ...opt("priority", Option.fromUndefinedOr(changes.priority)),
             ...opt("requirements", Option.fromUndefinedOr(changes.requirements)),
           }),
         ),
-      remove: ({ ctx, caller, parts }) =>
+      remove: ({ ctx, organization, parts }) =>
         Effect.map(
           runConvex(() =>
             ctx.runMutation(api.workpool.removeTaskAdmin, {
-              organization: caller.organization,
+              organization,
               pool: part(parts, "pool"),
               taskId: part(parts, "taskId"),
             }),
           ),
           (removed) => (removed ? { status: "removed" as const } : { status: "missing" as const }),
         ),
-      enqueue: ({ ctx, caller, parts, spec }) =>
+      enqueue: ({ ctx, organization, parts, spec }) =>
         Effect.map(
           runConvex(() =>
             enqueueTaskInDb(ctx, {
-              organization: caller.organization,
+              organization,
               spec: { ...spec, pool: part(parts, "pool") },
               maybeNow: Option.none(),
             }),
@@ -266,10 +266,10 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         Effect.map(
           runConvex(() =>
             watchTasksInDb(input.ctx, {
-              organization: input.caller.organization,
+              organization: input.organization,
               pool: part(input.parts, "pool"),
               deviceId: input.deviceId,
-              ownerHolder: input.caller.holder,
+              ownerHolder: input.organization,
               maybeAccountId: Option.fromUndefinedOr(input.accountId),
               maybeLimit: Option.fromUndefinedOr(input.limit),
             }),
@@ -279,11 +279,11 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
       claim: (input) =>
         runConvex(() =>
           claimTaskInDb(input.ctx, {
-            organization: input.caller.organization,
+            organization: input.organization,
             pool: part(input.parts, "pool"),
             taskId: part(input.parts, "taskId"),
             deviceId: input.deviceId,
-            ownerHolder: input.caller.holder,
+            ownerHolder: input.organization,
             maybeAccountId: Option.fromUndefinedOr(input.accountId),
             maybeLeaseMs: Option.fromUndefinedOr(input.leaseMs),
             maybeNow: Option.none(),
@@ -292,11 +292,11 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
       renewLease: (input) =>
         runConvex(() =>
           renewLeaseInDb(input.ctx, {
-            organization: input.caller.organization,
+            organization: input.organization,
             pool: part(input.parts, "pool"),
             taskId: part(input.parts, "taskId"),
             deviceId: input.deviceId,
-            ownerHolder: input.caller.holder,
+            ownerHolder: input.organization,
             maybeAccountId: Option.fromUndefinedOr(input.accountId),
             maybeLeaseMs: Option.fromUndefinedOr(input.leaseMs),
             maybeNow: Option.none(),
@@ -306,11 +306,11 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         Effect.map(
           runConvex(() =>
             completeTaskInDb(input.ctx, {
-              organization: input.caller.organization,
+              organization: input.organization,
               pool: part(input.parts, "pool"),
               taskId: part(input.parts, "taskId"),
               deviceId: input.deviceId,
-              ownerHolder: input.caller.holder,
+              ownerHolder: input.organization,
               maybeAccountId: Option.fromUndefinedOr(input.accountId),
               outcome: input.outcome,
               maybeWarmKeys: Option.fromUndefinedOr(input.warmKeys),
@@ -322,11 +322,11 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
       fail: (input) =>
         runConvex(() =>
           failTaskInDb(input.ctx, {
-            organization: input.caller.organization,
+            organization: input.organization,
             pool: part(input.parts, "pool"),
             taskId: part(input.parts, "taskId"),
             deviceId: input.deviceId,
-            ownerHolder: input.caller.holder,
+            ownerHolder: input.organization,
             maybeAccountId: Option.fromUndefinedOr(input.accountId),
             error: input.error,
             maybeRetryable: Option.fromUndefinedOr(input.retryable),
@@ -338,7 +338,7 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
         Effect.map(
           runConvex(() =>
             cancelTaskInDb(input.ctx, {
-              organization: input.caller.organization,
+              organization: input.organization,
               pool: part(input.parts, "pool"),
               taskId: part(input.parts, "taskId"),
               maybeReason: Option.fromUndefinedOr(input.reason),
@@ -350,7 +350,7 @@ export const workpoolConvexSystem: LocalConnectorSystem<readonly [typeof workpoo
       reassignExpired: (input) =>
         runConvex(() =>
           reassignExpiredInDb(input.ctx, {
-            organization: input.caller.organization,
+            organization: input.organization,
             pool: part(input.parts, "pool"),
             maybeLimit: Option.fromUndefinedOr(input.limit),
             maybeNow: Option.fromUndefinedOr(input.now),
