@@ -24,21 +24,11 @@ import type { FunctionReference } from "convex/server";
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
     connection: {
-      allow: FunctionReference<
+      clearGrants: FunctionReference<
         "mutation",
         "internal",
-        {
-          connection: string;
-          grants: Array<{
-            immutableId?: string;
-            instance: string;
-            permission: string;
-            resourceType: string;
-          }>;
-          holder: string;
-          organization: string;
-        },
-        null,
+        { limit?: number },
+        { deleted: number; done: boolean },
         Name
       >;
       completeSetupStep: FunctionReference<
@@ -67,6 +57,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           blob: string;
+          method?: string;
           organization: string;
           reach: Array<string>;
           requested: Array<{ provider: string; resourceType: string }>;
@@ -119,6 +110,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           account: { id: string; name: string };
           connection: string;
           expiresAt: number | null;
+          method?: string;
           resources: Array<{ provider: string; resourceType: string }>;
           setup: Array<
             | {
@@ -132,6 +124,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               }
             | {
                 _tag: "OrganizationSshKey";
+                canAutomate?: boolean;
                 completedAt?: number;
                 instructions: string;
                 keyTitle: string;
@@ -155,6 +148,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           expiresAt: number | null;
           fromSystem: string;
           keyVersion: number;
+          method?: string;
           organization: string;
           reach: Array<string>;
           refreshable: boolean;
@@ -175,20 +169,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
-          grant: {
-            immutableId?: string;
-            instance: string;
-            permission: string;
-            resourceType: string;
-          };
+          grant: { instance: string; permission: string; resourceType: string };
           job: {
             environment: string | null;
             idToken: string | null;
             repository: { id: string; name: string; owner: string };
             step: "context" | "build" | "deploy";
           };
+          organization: string;
         },
         | {
             expiresAt: number | null;
@@ -208,10 +197,87 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      options: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{
+          canonicalType?: string;
+          description: string;
+          deviceCodeHasUserCode?: boolean;
+          id: string;
+          inputs: Array<{
+            description?: string;
+            file?: boolean;
+            input:
+              { _tag: "FreeText" } | { _tag: "Choice"; options: Array<string> };
+            label?: string;
+            multiline?: boolean;
+            name: string;
+            optional?: boolean;
+            secret?: boolean;
+          }>;
+          instructions?: string;
+          label: string;
+          setupSteps?: Array<
+            | {
+                _tag: "OrganizationPasskey";
+                methods?: Array<string>;
+                rpId: string;
+                step: string;
+              }
+            | {
+                _tag: "OrganizationSshKey";
+                canAutomate?: boolean;
+                host?: string;
+                methods?: Array<string>;
+                step: string;
+              }
+          >;
+          signInHost?: string;
+          steps: Array<{ kind: "device-code" | "oauth-pkce" | "done" }>;
+        }>,
+        Name
+      >;
+      pollSetupStep: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          requestId: string;
+          sshPublicKey?: string;
+          step: string;
+        },
+        | {
+            requestId: string;
+            status: "waiting";
+            step:
+              | {
+                  expiresAt: number;
+                  kind: "device-code";
+                  pollAfterMs: number;
+                  userCode: string;
+                  verificationUrl: string;
+                  verificationUrlComplete?: string;
+                }
+              | {
+                  authorizationUrl: string;
+                  expiresAt: number;
+                  kind: "oauth-pkce";
+                  pollAfterMs: number;
+                };
+          }
+        | { status: "completed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       request: FunctionReference<
         "query",
         "internal",
         {
+          method?: string;
           replacing?: { connection: string; organization: string };
           requested: Array<{ provider: string; resourceType: string }>;
         },
@@ -235,6 +301,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           resourceTypes: Array<{
             changes: any;
             description: string;
+            events?: Array<{ description: string; name: string; payload: any }>;
             idParts?: Array<string>;
             label: string;
             module: string;
@@ -254,6 +321,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               watchable?: boolean;
             }>;
             parent: any;
+            permissionCapabilities?: Record<string, Array<string>>;
             permissions: Array<string>;
             requires: {
               create: string;
@@ -278,6 +346,60 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             spec: any;
           }>;
         }>,
+        Name
+      >;
+      setupSteps: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<
+          | {
+              _tag: "OrganizationPasskey";
+              methods?: Array<string>;
+              rpId: string;
+              step: string;
+            }
+          | {
+              _tag: "OrganizationSshKey";
+              canAutomate?: boolean;
+              host?: string;
+              methods?: Array<string>;
+              step: string;
+            }
+        >,
+        Name
+      >;
+      startSetupStep: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          sshPublicKey?: string;
+          step: string;
+        },
+        | {
+            requestId: string;
+            status: "waiting";
+            step:
+              | {
+                  expiresAt: number;
+                  kind: "device-code";
+                  pollAfterMs: number;
+                  userCode: string;
+                  verificationUrl: string;
+                  verificationUrlComplete?: string;
+                }
+              | {
+                  authorizationUrl: string;
+                  expiresAt: number;
+                  kind: "oauth-pkce";
+                  pollAfterMs: number;
+                };
+          }
+        | { status: "completed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
         Name
       >;
       status: FunctionReference<
@@ -305,8 +427,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
+          organization: string;
           spec: {
             accountId?: string;
             capabilities: {
@@ -369,9 +491,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           connection: string;
           id: string;
+          organization: string;
         },
         | {
             machine: {
@@ -409,11 +531,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       get: FunctionReference<
         "action",
         "internal",
-        {
-          caller: { holder: string; organization: string };
-          connection: string;
-          id: string;
-        },
+        { connection: string; id: string; organization: string },
         | {
             resource: {
               accountId: string | null;
@@ -453,7 +571,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           capabilities?: {
             labels: Record<string, string>;
             models: Array<{ model: string; provider: string; tier?: string }>;
@@ -464,6 +581,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           hostKind?: "local" | "kubernetes" | "digitalocean" | "other";
           id: string;
           maxConcurrent?: number;
+          organization: string;
           status?: "online" | "draining" | "offline";
           warmKeys?: Array<string>;
         },
@@ -505,8 +623,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
+          organization: string;
           parent: {
             limit?: number;
             pool: string;
@@ -551,7 +669,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           capabilities: {
             labels: Record<string, string>;
             models: Array<{ model: string; provider: string; tier?: string }>;
@@ -563,6 +680,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           hostKind: "local" | "kubernetes" | "digitalocean" | "other";
           id: string;
           maxConcurrent: number;
+          organization: string;
           warmKeys?: Array<string>;
         },
         | {
@@ -602,14 +720,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       remove: FunctionReference<
         "action",
         "internal",
-        {
-          caller: { holder: string; organization: string };
-          connection: string;
-          id: string;
-        },
+        { connection: string; id: string; organization: string },
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      resolve: FunctionReference<
+        "action",
+        "internal",
+        { connection: string; name: string; organization: string },
+        | { immutableId: string; status: "resolved" }
+        | { status: "not_found" }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -618,9 +741,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           connection: string;
           id: string;
+          organization: string;
         },
         | {
             machine: {
@@ -660,7 +783,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           changes: {
             capabilities?: {
               labels: Record<string, string>;
@@ -674,6 +796,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           connection: string;
           id: string;
+          organization: string;
         },
         | {
             resource: {
@@ -724,8 +847,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
+          organization: string;
           spec: {
             claimTimeoutMs?: number;
             defaultLeaseMs?: number;
@@ -760,11 +883,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       get: FunctionReference<
         "action",
         "internal",
-        {
-          caller: { holder: string; organization: string };
-          connection: string;
-          id: string;
-        },
+        { connection: string; id: string; organization: string },
         | {
             resource: {
               claimTimeoutMs: number;
@@ -784,11 +903,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       list: FunctionReference<
         "action",
         "internal",
-        {
-          caller: { holder: string; organization: string };
-          connection: string;
-          parent: {};
-        },
+        { connection: string; organization: string; parent: {} },
         | {
             resources: Array<{
               claimTimeoutMs: number;
@@ -807,14 +922,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       remove: FunctionReference<
         "action",
         "internal",
-        {
-          caller: { holder: string; organization: string };
-          connection: string;
-          id: string;
-        },
+        { connection: string; id: string; organization: string },
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      resolve: FunctionReference<
+        "action",
+        "internal",
+        { connection: string; name: string; organization: string },
+        | { immutableId: string; status: "resolved" }
+        | { status: "not_found" }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -822,7 +942,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           changes: {
             claimTimeoutMs?: number;
             defaultLeaseMs?: number;
@@ -830,6 +949,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           connection: string;
           id: string;
+          organization: string;
         },
         | {
             resource: {
@@ -862,9 +982,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
           id: string;
+          organization: string;
           reason?: string;
         },
         | {
@@ -922,11 +1042,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           connection: string;
           deviceId: string;
           id: string;
           leaseMs?: number;
+          organization: string;
         },
         | {
             status: "claimed";
@@ -983,10 +1103,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           connection: string;
           deviceId: string;
           id: string;
+          organization: string;
           outcome: {
             endState?: string;
             error?: string;
@@ -1050,8 +1170,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
+          organization: string;
           spec: {
             affinityKey?: string;
             claimTimeoutMs?: number;
@@ -1134,9 +1254,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
           id: string;
+          organization: string;
           spec: {
             affinityKey?: string;
             claimTimeoutMs?: number;
@@ -1211,11 +1331,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           connection: string;
           deviceId: string;
           error: string;
           id: string;
+          organization: string;
           retryable?: boolean;
           spend?: Record<string, number>;
         },
@@ -1272,11 +1392,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       get: FunctionReference<
         "action",
         "internal",
-        {
-          caller: { holder: string; organization: string };
-          connection: string;
-          id: string;
-        },
+        { connection: string; id: string; organization: string },
         | {
             resource: {
               affinityKey: string | null;
@@ -1331,8 +1447,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
+          organization: string;
           parent: {
             limit?: number;
             pool: string;
@@ -1398,11 +1514,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
-          caller: { holder: string; organization: string };
           connection: string;
           id: string;
           limit?: number;
           now?: number;
+          organization: string;
         },
         | {
             expiredClaims: number;
@@ -1416,11 +1532,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       remove: FunctionReference<
         "action",
         "internal",
-        {
-          caller: { holder: string; organization: string };
-          connection: string;
-          id: string;
-        },
+        { connection: string; id: string; organization: string },
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
@@ -1432,11 +1544,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           connection: string;
           deviceId: string;
           id: string;
           leaseMs?: number;
+          organization: string;
         },
         | {
             status: "renewed";
@@ -1488,11 +1600,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      resolve: FunctionReference<
+        "action",
+        "internal",
+        { connection: string; name: string; organization: string },
+        | { immutableId: string; status: "resolved" }
+        | { status: "not_found" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       update: FunctionReference<
         "action",
         "internal",
         {
-          caller: { holder: string; organization: string };
           changes: {
             priority?: number;
             requirements?: {
@@ -1504,6 +1624,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           connection: string;
           id: string;
+          organization: string;
         },
         | {
             resource: {
@@ -1569,11 +1690,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           accountId?: string;
-          caller: { holder: string; organization: string };
           connection: string;
           deviceId: string;
           id: string;
           limit?: number;
+          organization: string;
         },
         | {
             status: "assigned";
