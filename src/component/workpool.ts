@@ -1,4 +1,4 @@
-import type { GenericMutationCtx, GenericQueryCtx } from "convex/server";
+import type { GenericDatabaseReader, GenericDatabaseWriter, NamedTableInfo, QueryInitializer, TableNamesInDataModel } from "convex/server";
 import { v, type GenericId, type Infer } from "convex/values";
 import { Option, Schema, Struct } from "effect";
 import {
@@ -42,8 +42,16 @@ const MAX_LIST_LIMIT = 128;
 const MAX_WATCH_LIMIT = 64;
 const DEFAULT_MAX_ATTEMPTS = 3;
 
-export type DbQueryCtx = Pick<GenericQueryCtx<DataModel>, "db">;
-export type DbMutationCtx = Pick<GenericMutationCtx<DataModel>, "db">;
+/**
+ * The database as the workpool's own functions may read it: `query` offers only `withIndex`, so every read goes through an
+ * index and a table scan does not compile.
+ */
+interface IndexedReader {
+  readonly get: GenericDatabaseReader<DataModel>["get"];
+  readonly query: <Table extends TableNamesInDataModel<DataModel>>(table: Table) => Pick<QueryInitializer<NamedTableInfo<DataModel, Table>>, "withIndex">;
+}
+export type DbQueryCtx = { readonly db: IndexedReader };
+export type DbMutationCtx = { readonly db: IndexedReader & Pick<GenericDatabaseWriter<DataModel>, "insert" | "patch" | "delete"> };
 type PoolDoc = Doc<"workpoolPools">;
 type MachineDoc = Doc<"workpoolMachines">;
 type TaskDoc = Doc<"workpoolTasks">;
@@ -181,22 +189,36 @@ const sameOptionalString = (maybeActual: Option.Option<string>, maybeExpected: O
     onSome: (actual) => Option.exists(maybeExpected, (expected) => actual === expected),
   });
 
-/** Enforces that a machine mutation or watch query is invoked strictly by the machine's owning holder and account. */
-function assertMachineOwnership(machine: MachineDoc, ownerHolder: string, maybeAccountId: Option.Option<string>): void {
-  if (machine.ownerHolder !== ownerHolder || !sameOptionalString(Option.fromNullOr(machine.accountId), maybeAccountId)) {
-    throw new Error(`Device "${machine.deviceId}" in pool "${machine.pool}" is not owned by this caller.`);
-  }
+/**
+ * What a call about a machine that isn't the caller's is told, whether another owner holds it or no machine has that ID: one
+ * answer naming no ID, so a refusal never tells which machines exist.
+ */
+export const MACHINE_NOT_OWNED = "This owner has no machine with that ID in this pool.";
+
+/** What a call about a task that isn't assigned to the caller's machine is told, whether or not the task exists. */
+export const TASK_NOT_OWNED = "This owner's machine has no task with that ID in this pool.";
+
+/** Why a machine isn't removed: one removal puts at most `REASSIGN_MAX_LIMIT` of its tasks in each status back in the queue. */
+export const MACHINE_HOLDS_TOO_MANY = `This machine holds more than ${REASSIGN_MAX_LIMIT} assigned or running tasks, more than one removal puts back in the queue. Set it offline, and remove it once it holds fewer: its running tasks finish, and reassignExpired puts its unclaimed ones back in the queue.`;
+
+/** The machine, when it is the caller's: the same owner, account and device it was registered with. */
+function ownedMachine(maybeMachine: Option.Option<MachineDoc>, ownerHolder: string, maybeAccountId: Option.Option<string>): MachineDoc {
+  const isOwned = (machine: MachineDoc): boolean =>
+    machine.ownerHolder === ownerHolder && sameOptionalString(Option.fromNullOr(machine.accountId), maybeAccountId);
+  return Option.getOrThrowWith(Option.filter(maybeMachine, isOwned), () => new Error(MACHINE_NOT_OWNED));
 }
 
-/** Enforces that a worker task mutation is invoked strictly by the device, holder, and account assigned to that task. */
-function assertTaskOwnership(task: TaskDoc, deviceId: string, ownerHolder: string, maybeAccountId: Option.Option<string>): void {
-  if (
-    !Option.exists(Option.fromNullOr(task.assignedDeviceId), (assigned) => assigned === deviceId) ||
-    !Option.exists(Option.fromNullOr(task.assignedOwnerHolder), (holder) => holder === ownerHolder) ||
-    !sameOptionalString(Option.fromNullOr(task.assignedAccountId), maybeAccountId)
-  ) {
-    throw new Error(`Task "${task.taskId}" in pool "${task.pool}" is not assigned to device "${deviceId}" for this caller.`);
-  }
+/** Whether the task is assigned to the caller's machine: the same device, owner and account it was assigned to. */
+const isAssignedTo =
+  (deviceId: string, ownerHolder: string, maybeAccountId: Option.Option<string>) =>
+  (task: TaskDoc): boolean =>
+    Option.contains(Option.fromNullOr(task.assignedDeviceId), deviceId) &&
+    Option.contains(Option.fromNullOr(task.assignedOwnerHolder), ownerHolder) &&
+    sameOptionalString(Option.fromNullOr(task.assignedAccountId), maybeAccountId);
+
+/** The task, when it is assigned to the caller's machine. */
+function ownedTask(maybeTask: Option.Option<TaskDoc>, deviceId: string, ownerHolder: string, maybeAccountId: Option.Option<string>): TaskDoc {
+  return Option.getOrThrowWith(Option.filter(maybeTask, isAssignedTo(deviceId, ownerHolder, maybeAccountId)), () => new Error(TASK_NOT_OWNED));
 }
 
 async function readPool(ctx: DbQueryCtx, organization: string, pool: string): Promise<Option.Option<PoolDoc>> {
@@ -401,6 +423,61 @@ async function assignQueuedTasksToMachine(ctx: DbMutationCtx, machineId: Generic
   return assignedTaskIds;
 }
 
+/** Puts each task back in the queue and offers it to a machine other than `deviceId`; answers the IDs handed out again. */
+async function requeueElsewhere(ctx: DbMutationCtx, tasks: ReadonlyArray<TaskDoc>, deviceId: string, now: number): Promise<Array<string>> {
+  const reassignedTaskIds: Array<string> = [];
+  for (const task of tasks) {
+    const requeued = {
+      status: "queued" as const,
+      ...UNASSIGNED_FIELDS,
+      updatedAt: now,
+    };
+    await ctx.db.patch(task._id, requeued);
+    const updated = await dispatchQueuedTask(ctx, { ...task, ...requeued }, now, Option.some(deviceId));
+    if (updated.status === "assigned") {
+      reassignedTaskIds.push(task.taskId);
+    }
+  }
+  return reassignedTaskIds;
+}
+
+/** At most `limit` of the tasks a device holds in `status`. */
+async function tasksOnDevice(
+  ctx: DbQueryCtx,
+  args: { readonly organization: string; readonly pool: string; readonly deviceId: string },
+  status: "assigned" | "running",
+  limit: number,
+): Promise<Array<TaskDoc>> {
+  return await ctx.db
+    .query("workpoolTasks")
+    .withIndex("by_assigned_device_status", (q) =>
+      q.eq("organization", args.organization).eq("pool", args.pool).eq("assignedDeviceId", args.deviceId).eq("status", status),
+    )
+    .take(limit);
+}
+
+/**
+ * Removes a machine and puts every task assigned to it or running on it back in the queue, so no task stays with a device
+ * ID that anyone may register next. A machine holding more tasks in one status than one removal moves stays, untouched.
+ */
+export async function removeMachineInDb(
+  ctx: DbMutationCtx,
+  args: { readonly organization: string; readonly pool: string; readonly deviceId: string; readonly maybeNow: Option.Option<number> },
+): Promise<boolean> {
+  const maybeExisting = await readMachine(ctx, args.organization, args.pool, args.deviceId);
+  if (Option.isNone(maybeExisting)) return false;
+  const assigned = await tasksOnDevice(ctx, args, "assigned", REASSIGN_MAX_LIMIT + 1);
+  const running = await tasksOnDevice(ctx, args, "running", REASSIGN_MAX_LIMIT + 1);
+  if (assigned.length > REASSIGN_MAX_LIMIT || running.length > REASSIGN_MAX_LIMIT) {
+    throw new Error(MACHINE_HOLDS_TOO_MANY);
+  }
+  const now = Option.getOrElse(args.maybeNow, () => Date.now());
+  await clearWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId);
+  await ctx.db.delete(maybeExisting.value._id);
+  await requeueElsewhere(ctx, [...assigned, ...running], args.deviceId, now);
+  return true;
+}
+
 async function releaseMachineSlot(
   ctx: DbMutationCtx,
   organization: string,
@@ -456,6 +533,9 @@ export async function registerMachineInDb(
   if (!Number.isInteger(args.maxConcurrent) || args.maxConcurrent < 1) {
     throw new Error("maxConcurrent must be an integer greater than or equal to 1.");
   }
+  if (args.ownerHolder.length === 0) {
+    throw new Error("A machine needs an owner, and the organization's code gave none.");
+  }
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
   const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
   const warmKeys = Option.match(args.maybeWarmKeys, { onNone: () => [], onSome: normalizeWarmKeys });
@@ -464,8 +544,7 @@ export async function registerMachineInDb(
   const maybeExisting = await readMachine(ctx, args.organization, args.pool, args.deviceId);
 
   if (Option.isSome(maybeExisting)) {
-    const existing = maybeExisting.value;
-    assertMachineOwnership(existing, args.ownerHolder, maybeAccountId);
+    const existing = ownedMachine(maybeExisting, args.ownerHolder, maybeAccountId);
 
     const nextHasFreeSlot = computeHasFreeSlot("online", existing.activeCount, existing.assignedCount, args.maxConcurrent);
     const patch = {
@@ -528,12 +607,8 @@ export async function heartbeatMachineInDb(
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<{ readonly machine: MachineWire; readonly assignedTaskIds: Array<string> }> {
-  const maybeExisting = await readMachine(ctx, args.organization, args.pool, args.deviceId);
-  if (Option.isNone(maybeExisting)) {
-    throw new Error(`Machine "${args.deviceId}" is not registered in pool "${args.pool}".`);
-  }
-  const existing = maybeExisting.value;
-  assertMachineOwnership(existing, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  const existing = ownedMachine(await readMachine(ctx, args.organization, args.pool, args.deviceId), args.ownerHolder, maybeAccountId);
 
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
   const maybePool = await readPool(ctx, args.organization, args.pool);
@@ -584,12 +659,8 @@ export async function drainMachineInDb(
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<MachineWire> {
-  const maybeExisting = await readMachine(ctx, args.organization, args.pool, args.deviceId);
-  if (Option.isNone(maybeExisting)) {
-    throw new Error(`Machine "${args.deviceId}" is not registered in pool "${args.pool}".`);
-  }
-  const existing = maybeExisting.value;
-  assertMachineOwnership(existing, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  const existing = ownedMachine(await readMachine(ctx, args.organization, args.pool, args.deviceId), args.ownerHolder, maybeAccountId);
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
   const patch = { status: "draining" as const, hasFreeSlot: false, lastHeartbeatAt: now };
   await ctx.db.patch(existing._id, patch);
@@ -607,12 +678,8 @@ export async function unregisterMachineInDb(
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<{ readonly machine: MachineWire; readonly reassignedTaskIds: Array<string> }> {
-  const maybeExisting = await readMachine(ctx, args.organization, args.pool, args.deviceId);
-  if (Option.isNone(maybeExisting)) {
-    throw new Error(`Machine "${args.deviceId}" is not registered in pool "${args.pool}".`);
-  }
-  const existing = maybeExisting.value;
-  assertMachineOwnership(existing, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  const existing = ownedMachine(await readMachine(ctx, args.organization, args.pool, args.deviceId), args.ownerHolder, maybeAccountId);
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
 
   // Mark offline and clear warm-key index entries so reassigned/new tasks never waste warm lookup slots on an unregistered device.
@@ -625,26 +692,8 @@ export async function unregisterMachineInDb(
   });
   await clearWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId);
 
-  const unacknowledged = await ctx.db
-    .query("workpoolTasks")
-    .withIndex("by_assigned_device_status", (q) =>
-      q.eq("organization", args.organization).eq("pool", args.pool).eq("assignedDeviceId", args.deviceId).eq("status", "assigned"),
-    )
-    .take(REASSIGN_MAX_LIMIT);
-
-  const reassignedTaskIds: Array<string> = [];
-  for (const task of unacknowledged) {
-    const requeued = {
-      status: "queued" as const,
-      ...UNASSIGNED_FIELDS,
-      updatedAt: now,
-    };
-    await ctx.db.patch(task._id, requeued);
-    const updated = await dispatchQueuedTask(ctx, { ...task, ...requeued }, now, Option.some(args.deviceId));
-    if (updated.status === "assigned") {
-      reassignedTaskIds.push(task.taskId);
-    }
-  }
+  const unacknowledged = await tasksOnDevice(ctx, args, "assigned", REASSIGN_MAX_LIMIT);
+  const reassignedTaskIds = await requeueElsewhere(ctx, unacknowledged, args.deviceId, now);
 
   const fallback = { ...existing, status: "offline" as const, hasFreeSlot: false, assignedCount: 0, lastHeartbeatAt: now, expiresAt: now };
   const updatedMachine = Option.getOrElse(Option.fromNullOr(await ctx.db.get(existing._id)), () => fallback);
@@ -716,20 +765,14 @@ export async function watchTasksInDb(
     readonly maybeLimit: Option.Option<number>;
   },
 ): Promise<Array<TaskWire>> {
-  const maybeMachine = await readMachine(ctx, args.organization, args.pool, args.deviceId);
-  if (Option.isNone(maybeMachine)) {
-    throw new Error(`Machine "${args.deviceId}" is not registered in pool "${args.pool}".`);
-  }
-  assertMachineOwnership(maybeMachine.value, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  // Refuses a machine that isn't the caller's before reading which tasks it has.
+  ownedMachine(await readMachine(ctx, args.organization, args.pool, args.deviceId), args.ownerHolder, maybeAccountId);
 
   const limit = clampLimit(args.maybeLimit, DEFAULT_WATCH_LIMIT, MAX_WATCH_LIMIT);
-  const rows = await ctx.db
-    .query("workpoolTasks")
-    .withIndex("by_assigned_device_status", (q) =>
-      q.eq("organization", args.organization).eq("pool", args.pool).eq("assignedDeviceId", args.deviceId).eq("status", "assigned"),
-    )
-    .take(limit);
-  return rows.map(toTaskWire);
+  const rows = await tasksOnDevice(ctx, args, "assigned", limit);
+  // Only tasks assigned under the caller's owner and account: the machine's device ID alone doesn't say whose a task is.
+  return rows.filter(isAssignedTo(args.deviceId, args.ownerHolder, maybeAccountId)).map(toTaskWire);
 }
 
 export async function claimTaskInDb(
@@ -745,12 +788,8 @@ export async function claimTaskInDb(
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<{ readonly status: "claimed"; readonly task: TaskWire } | { readonly status: "notAssigned"; readonly reason: string }> {
-  const maybeTask = await readTask(ctx, args.organization, args.pool, args.taskId);
-  if (Option.isNone(maybeTask)) {
-    return { status: "notAssigned" as const, reason: `Task "${args.taskId}" does not exist.` };
-  }
-  const task = maybeTask.value;
-  assertTaskOwnership(task, args.deviceId, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  const task = ownedTask(await readTask(ctx, args.organization, args.pool, args.taskId), args.deviceId, args.ownerHolder, maybeAccountId);
 
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
   if (task.status !== "assigned") {
@@ -802,12 +841,8 @@ export async function renewLeaseInDb(
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<{ readonly status: "renewed"; readonly task: TaskWire } | { readonly status: "lostLease"; readonly reason: string }> {
-  const maybeTask = await readTask(ctx, args.organization, args.pool, args.taskId);
-  if (Option.isNone(maybeTask)) {
-    return { status: "lostLease" as const, reason: `Task "${args.taskId}" does not exist.` };
-  }
-  const task = maybeTask.value;
-  assertTaskOwnership(task, args.deviceId, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  const task = ownedTask(await readTask(ctx, args.organization, args.pool, args.taskId), args.deviceId, args.ownerHolder, maybeAccountId);
 
   const now = Option.getOrElse(args.maybeNow, () => Date.now());
   if (task.status !== "running") {
@@ -841,12 +876,8 @@ export async function completeTaskInDb(
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<{ readonly task: TaskWire } & NextAssignedWire> {
-  const maybeTask = await readTask(ctx, args.organization, args.pool, args.taskId);
-  if (Option.isNone(maybeTask)) {
-    throw new Error(`Task "${args.taskId}" does not exist in pool "${args.pool}".`);
-  }
-  const task = maybeTask.value;
-  assertTaskOwnership(task, args.deviceId, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  const task = ownedTask(await readTask(ctx, args.organization, args.pool, args.taskId), args.deviceId, args.ownerHolder, maybeAccountId);
   if (task.status !== "running") {
     throw new Error(`Cannot complete task "${args.taskId}" in status "${task.status}".`);
   }
@@ -896,12 +927,8 @@ export async function failTaskInDb(
     readonly maybeNow: Option.Option<number>;
   },
 ): Promise<{ readonly status: "requeued" | "failed"; readonly task: TaskWire } & NextAssignedWire> {
-  const maybeTask = await readTask(ctx, args.organization, args.pool, args.taskId);
-  if (Option.isNone(maybeTask)) {
-    throw new Error(`Task "${args.taskId}" does not exist in pool "${args.pool}".`);
-  }
-  const task = maybeTask.value;
-  assertTaskOwnership(task, args.deviceId, args.ownerHolder, normalizeNonEmpty(args.maybeAccountId));
+  const maybeAccountId = normalizeNonEmpty(args.maybeAccountId);
+  const task = ownedTask(await readTask(ctx, args.organization, args.pool, args.taskId), args.deviceId, args.ownerHolder, maybeAccountId);
   if (task.status !== "running") {
     throw new Error(`Cannot fail task "${args.taskId}" in status "${task.status}".`);
   }
@@ -1394,13 +1421,7 @@ export const updateMachineAdmin = mutation({
 export const removeMachineAdmin = mutation({
   args: { organization: v.string(), pool: v.string(), deviceId: v.string() },
   returns: v.boolean(),
-  handler: async (ctx, args) => {
-    const maybeExisting = await readMachine(ctx, args.organization, args.pool, args.deviceId);
-    if (Option.isNone(maybeExisting)) return false;
-    await clearWorkpoolWarmKeys(ctx, args.organization, args.pool, args.deviceId);
-    await ctx.db.delete(maybeExisting.value._id);
-    return true;
-  },
+  handler: async (ctx, args) => await removeMachineInDb(ctx, { ...args, maybeNow: Option.none() }),
 });
 
 // ---------------------------------------------------------------------------

@@ -1,13 +1,29 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, expectTypeOf, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
-import { Option, Schema } from "effect";
+import { Option, Record, Schema } from "effect";
 import { AFFINITY_STARVATION_GUARD_MS, MAX_WARM_KEYS } from "jive-resource-provider-workpool";
 import { api } from "../src/component/_generated/api";
 import * as machinesModule from "../src/component/machines";
 import * as poolsModule from "../src/component/pools";
 import schema from "../src/component/schema";
 import * as tasksModule from "../src/component/tasks";
+import {
+  claimTaskInDb,
+  completeTaskInDb,
+  drainMachineInDb,
+  failTaskInDb,
+  heartbeatMachineInDb,
+  MACHINE_HOLDS_TOO_MANY,
+  MACHINE_NOT_OWNED,
+  registerMachineInDb,
+  renewLeaseInDb,
+  TASK_NOT_OWNED,
+  unregisterMachineInDb,
+  watchTasksInDb,
+  type DbMutationCtx,
+  type DbQueryCtx,
+} from "../src/component/workpool";
 import { workpoolConvexIdentity } from "../src/identity";
 
 const callMutation = (t: ReturnType<typeof makeTest>, name: string, args: Record<string, unknown>) =>
@@ -558,7 +574,7 @@ describe("workpool Convex component engine", () => {
         capabilities: baseCapabilities,
         now: t0 + 200,
       }),
-    ).rejects.toThrow(/not owned by this caller/);
+    ).rejects.toThrow(/This owner has no machine with that ID/);
 
     await expect(
       t.mutation(api.workpool.heartbeatMachine, {
@@ -569,7 +585,7 @@ describe("workpool Convex component engine", () => {
         accountId: "acct-bob",
         now: t0 + 200,
       }),
-    ).rejects.toThrow(/not owned by this caller/);
+    ).rejects.toThrow(/This owner has no machine with that ID/);
 
     await expect(
       t.query(api.workpool.watchTasks, {
@@ -579,7 +595,7 @@ describe("workpool Convex component engine", () => {
         ownerHolder: "user:bob",
         accountId: "acct-bob",
       }),
-    ).rejects.toThrow(/not owned by this caller/);
+    ).rejects.toThrow(/This owner has no machine with that ID/);
 
     // Bob cannot claim Alice's task under his own deviceId or spoofing Alice's deviceId.
     await expect(
@@ -592,7 +608,7 @@ describe("workpool Convex component engine", () => {
         accountId: "acct-bob",
         now: t0 + 300,
       }),
-    ).rejects.toThrow(/not assigned to device/);
+    ).rejects.toThrow(/This owner.s machine has no task with that ID/);
 
     await expect(
       t.mutation(api.workpool.claimTask, {
@@ -604,7 +620,7 @@ describe("workpool Convex component engine", () => {
         accountId: "acct-bob",
         now: t0 + 300,
       }),
-    ).rejects.toThrow(/not assigned to device/);
+    ).rejects.toThrow(/This owner.s machine has no task with that ID/);
 
     // Alice claims her own task cleanly; Bob still cannot renewLease, complete, or fail it.
     const claimed = await t.mutation(api.workpool.claimTask, {
@@ -628,7 +644,7 @@ describe("workpool Convex component engine", () => {
         accountId: "acct-spoofed",
         now: t0 + 500,
       }),
-    ).rejects.toThrow(/not assigned to device/);
+    ).rejects.toThrow(/This owner.s machine has no task with that ID/);
 
     await expect(
       t.mutation(api.workpool.completeTask, {
@@ -641,7 +657,7 @@ describe("workpool Convex component engine", () => {
         outcome: { endState: "done" },
         now: t0 + 600,
       }),
-    ).rejects.toThrow(/not assigned to device/);
+    ).rejects.toThrow(/This owner.s machine has no task with that ID/);
 
     await expect(
       t.mutation(api.workpool.failTask, {
@@ -654,7 +670,7 @@ describe("workpool Convex component engine", () => {
         error: "spoofed",
         now: t0 + 600,
       }),
-    ).rejects.toThrow(/not assigned to device/);
+    ).rejects.toThrow(/This owner.s machine has no task with that ID/);
   });
 
   test("retryable fail requeues onto another peer and cancel frees the active slot for the next queued task", async () => {
@@ -946,6 +962,7 @@ describe("workpool Convex component engine", () => {
           organization: "other-org",
           id: "prod",
           deviceId: "pod-1",
+          owner: "worker:pod-1",
           accountId: "acct-pod-1",
         }),
       );
@@ -965,6 +982,7 @@ describe("workpool Convex component engine", () => {
           organization: "chaine",
           id: "prod",
           deviceId: "pod-1",
+          owner: "worker:pod-1",
           accountId: "acct-pod-1",
           hostKind: "kubernetes",
           maxConcurrent: 1,
@@ -1007,6 +1025,7 @@ describe("workpool Convex component engine", () => {
           organization: "chaine",
           id: "prod",
           deviceId: "pod-1",
+          owner: "worker:pod-1",
           accountId: "acct-pod-2",
         }),
       );
@@ -1018,6 +1037,7 @@ describe("workpool Convex component engine", () => {
           organization: "chaine",
           id: "prod/job-1",
           deviceId: "pod-1",
+          owner: "worker:pod-1",
           accountId: "acct-pod-2",
         }),
       );
@@ -1029,6 +1049,7 @@ describe("workpool Convex component engine", () => {
           organization: "chaine",
           id: "prod/job-1",
           deviceId: "pod-2",
+          owner: "worker:pod-1",
           accountId: "acct-pod-1",
         }),
       );
@@ -1040,6 +1061,7 @@ describe("workpool Convex component engine", () => {
           organization: "chaine",
           id: "prod",
           deviceId: "pod-1",
+          owner: "worker:pod-1",
           accountId: "acct-pod-1",
         }),
       );
@@ -1051,6 +1073,7 @@ describe("workpool Convex component engine", () => {
           organization: "chaine",
           id: "prod/job-1",
           deviceId: "pod-1",
+          owner: "worker:pod-1",
           accountId: "acct-pod-1",
         }),
       );
@@ -1062,6 +1085,7 @@ describe("workpool Convex component engine", () => {
           organization: "chaine",
           id: "prod/job-1",
           deviceId: "pod-1",
+          owner: "worker:pod-1",
           accountId: "acct-pod-1",
           outcome: { endState: "done" },
           warmKeys: ["repo:chaine", "open-empires/aoe2-in-browser#main"],
@@ -1345,5 +1369,396 @@ describe("workpool Convex component engine", () => {
       now: t0 + 1_000 + AFFINITY_STARVATION_GUARD_MS + 1,
     });
     expect(Option.fromNullOr(done.nextAssignedTaskId)).toEqual(Option.some("cold-old"));
+  });
+});
+
+/** Who calls about a machine, as the organization's code names them: the owner it verified, a person's account, and the device. */
+interface Caller {
+  readonly owner: string;
+  readonly maybeAccountId: Option.Option<string>;
+  readonly deviceId: string;
+}
+
+const ORGANIZATION = "chaine";
+const POOL = "prod";
+const TASK = "job-1";
+const alicesLaptop: Caller = { owner: "account:alice", maybeAccountId: Option.some("alice"), deviceId: "alice-mac" };
+const bobsLaptop: Caller = { owner: "account:bob", maybeAccountId: Option.some("bob"), deviceId: "bob-mac" };
+const reviewWorker: Caller = { owner: "compute:review-1", maybeAccountId: Option.none(), deviceId: "review-1" };
+const buildWorker: Caller = { owner: "compute:build-1", maybeAccountId: Option.none(), deviceId: "build-1" };
+
+/** The machine and task a call names. */
+interface Target {
+  readonly deviceId: string;
+  readonly taskId: string;
+}
+
+/** How far the machine's own work has gone before the call: registered, given the task, or running it. */
+type Stage = "registered" | "assigned" | "running";
+
+interface Operation {
+  readonly name: string;
+  readonly stage: Stage;
+  readonly succeeds: string;
+  readonly refusal: string;
+  /** Only `register` makes a machine when none has the ID, so only its refusal can't read like a missing machine's. */
+  readonly makesMissing: boolean;
+  readonly call: (t: ReturnType<typeof makeTest>, connection: string, target: Target, caller: Caller) => Promise<unknown>;
+}
+
+const callerArgs = (caller: Caller): Record<string, string> => ({ owner: caller.owner, ...Record.getSomes({ accountId: caller.maybeAccountId }) });
+
+const onTheMachine = (connection: string, target: Target, caller: Caller): Record<string, unknown> => ({
+  connection,
+  organization: ORGANIZATION,
+  id: `${POOL}/${target.deviceId}`,
+  ...callerArgs(caller),
+});
+
+const inThePool = (connection: string, target: Target, caller: Caller): Record<string, unknown> => ({
+  connection,
+  organization: ORGANIZATION,
+  id: POOL,
+  deviceId: target.deviceId,
+  ...callerArgs(caller),
+});
+
+const onTheTask = (connection: string, target: Target, caller: Caller): Record<string, unknown> => ({
+  connection,
+  organization: ORGANIZATION,
+  id: `${POOL}/${target.taskId}`,
+  deviceId: target.deviceId,
+  ...callerArgs(caller),
+});
+
+const registerWith =
+  (maxConcurrent: number): Operation["call"] =>
+  (t, connection, target, caller) =>
+    callMutation(t, "machines:register", {
+      ...inThePool(connection, target, caller),
+      hostKind: "local",
+      maxConcurrent,
+      capabilities: baseCapabilities,
+    });
+
+const register = registerWith(1);
+
+const claim: Operation["call"] = (t, connection, target, caller) => callMutation(t, "tasks:claim", onTheTask(connection, target, caller));
+
+const OPERATIONS: ReadonlyArray<Operation> = [
+  { name: "register on an existing device", stage: "registered", succeeds: "registered", refusal: MACHINE_NOT_OWNED, makesMissing: true, call: register },
+  {
+    name: "heartbeat",
+    stage: "registered",
+    succeeds: "ok",
+    refusal: MACHINE_NOT_OWNED,
+    makesMissing: false,
+    call: (t, connection, target, caller) => callMutation(t, "machines:heartbeat", onTheMachine(connection, target, caller)),
+  },
+  {
+    name: "drain",
+    stage: "registered",
+    succeeds: "draining",
+    refusal: MACHINE_NOT_OWNED,
+    makesMissing: false,
+    call: (t, connection, target, caller) => callMutation(t, "machines:drain", onTheMachine(connection, target, caller)),
+  },
+  {
+    name: "unregister",
+    stage: "assigned",
+    succeeds: "offline",
+    refusal: MACHINE_NOT_OWNED,
+    makesMissing: false,
+    call: (t, connection, target, caller) => callMutation(t, "machines:unregister", onTheMachine(connection, target, caller)),
+  },
+  {
+    name: "watch",
+    stage: "assigned",
+    succeeds: "assigned",
+    refusal: MACHINE_NOT_OWNED,
+    makesMissing: false,
+    call: (t, connection, target, caller) => callQuery(t, "tasks:watch", inThePool(connection, target, caller)),
+  },
+  { name: "claim", stage: "assigned", succeeds: "claimed", refusal: TASK_NOT_OWNED, makesMissing: false, call: claim },
+  {
+    name: "renewLease",
+    stage: "running",
+    succeeds: "renewed",
+    refusal: TASK_NOT_OWNED,
+    makesMissing: false,
+    call: (t, connection, target, caller) => callMutation(t, "tasks:renewLease", onTheTask(connection, target, caller)),
+  },
+  {
+    name: "complete",
+    stage: "running",
+    succeeds: "completed",
+    refusal: TASK_NOT_OWNED,
+    makesMissing: false,
+    call: (t, connection, target, caller) => callMutation(t, "tasks:complete", { ...onTheTask(connection, target, caller), outcome: { endState: "done" } }),
+  },
+  {
+    name: "fail",
+    stage: "running",
+    succeeds: "failed",
+    refusal: TASK_NOT_OWNED,
+    makesMissing: false,
+    call: (t, connection, target, caller) => callMutation(t, "tasks:fail", { ...onTheTask(connection, target, caller), error: "crashed" }),
+  },
+];
+
+/** Every row the component keeps, to show that a refused call wrote nothing. */
+const rowsOf = (t: ReturnType<typeof makeTest>) =>
+  t.run(async (ctx) => ({
+    machines: await ctx.db.query("workpoolMachines").collect(),
+    tasks: await ctx.db.query("workpoolTasks").collect(),
+    warmKeys: await ctx.db.query("workpoolWarmKeys").collect(),
+  }));
+
+/** The organization's connection and its pool, holding nothing yet. */
+const connectedPool = async (): Promise<{ readonly t: ReturnType<typeof makeTest>; readonly connection: string }> => {
+  const t = makeTest();
+  const connected = await t.action(api.connection.connect, {
+    organization: ORGANIZATION,
+    reach: [POOL],
+    blob: "",
+    requested: [
+      { provider: "workpool", resourceType: "pool" },
+      { provider: "workpool", resourceType: "machine" },
+      { provider: "workpool", resourceType: "task" },
+    ],
+  });
+  if (connected.status !== "connected") throw new Error(`the test's connection was refused: ${JSON.stringify(connected)}`);
+  const connection = connected.connection;
+  expect(await t.action(api.pools.create, { connection, organization: ORGANIZATION, spec: { pool: POOL } })).toMatchObject({ status: "ready" });
+  return { t, connection };
+};
+
+const enqueue = (t: ReturnType<typeof makeTest>, connection: string, taskId = TASK) =>
+  callMutation(t, "tasks:enqueue", {
+    connection,
+    organization: ORGANIZATION,
+    id: POOL,
+    spec: { pool: POOL, taskId, workflow: "skill-refinement", step: "draft", flowId: "flow-1" },
+  });
+
+/** The pool's administrator removes a machine. */
+const removeMachine = (t: ReturnType<typeof makeTest>, connection: string, deviceId: string) =>
+  t.action(api.machines.remove, { connection, organization: ORGANIZATION, id: `${POOL}/${deviceId}` });
+
+/** The pool with `owner`'s machine in it, at `stage` of its work on the pool's one task. */
+const started = async (owner: Caller, stage: Stage) => {
+  const { t, connection } = await connectedPool();
+  const target = { deviceId: owner.deviceId, taskId: TASK };
+  expect(await register(t, connection, target, owner)).toMatchObject({ status: "registered" });
+  if (stage !== "registered") {
+    expect(await enqueue(t, connection)).toMatchObject({ status: "enqueued", task: { status: "assigned", assignedDeviceId: owner.deviceId } });
+  }
+  if (stage === "running") expect(await claim(t, connection, target, owner)).toMatchObject({ status: "claimed" });
+  return { t, connection, target };
+};
+
+const IMPOSTORS = [
+  { name: "another person's laptop calling as a person's laptop", owner: alicesLaptop, impostor: { ...bobsLaptop, deviceId: alicesLaptop.deviceId } },
+  { name: "a cloud worker calling as a person's laptop", owner: alicesLaptop, impostor: { ...reviewWorker, deviceId: alicesLaptop.deviceId } },
+  { name: "the person's owner without the person's account", owner: alicesLaptop, impostor: { ...alicesLaptop, maybeAccountId: Option.none() } },
+  { name: "another cloud worker calling as a cloud worker", owner: reviewWorker, impostor: { ...buildWorker, deviceId: reviewWorker.deviceId } },
+  { name: "a person's laptop calling as a cloud worker", owner: reviewWorker, impostor: { ...alicesLaptop, deviceId: reviewWorker.deviceId } },
+  { name: "the cloud worker's owner with a person's account", owner: reviewWorker, impostor: { ...reviewWorker, maybeAccountId: Option.some("alice") } },
+];
+
+const IMPERSONATIONS = OPERATIONS.flatMap((operation) => IMPOSTORS.map((impostor) => ({ ...impostor, operation, label: operation.name })));
+const BY_OPERATION = OPERATIONS.map((operation) => ({ operation, label: operation.name }));
+
+describe("the owner the organization's code gives on every call about a machine or its tasks", () => {
+  test.each(IMPERSONATIONS)("$label refuses $name without a trace, then serves the owner", async ({ owner, impostor, operation }) => {
+    const { t, connection, target } = await started(owner, operation.stage);
+    const before = await rowsOf(t);
+
+    const refused = await operation.call(t, connection, target, impostor);
+    expect(refused).toEqual({ status: "refused", reason: operation.refusal });
+    expect(await rowsOf(t)).toEqual(before);
+
+    // The same call about a machine or task that doesn't exist gets the same answer.
+    if (!operation.makesMissing) {
+      expect(await operation.call(t, connection, { deviceId: "ghost-1", taskId: "ghost-1" }, impostor)).toEqual(refused);
+      expect(await rowsOf(t)).toEqual(before);
+    }
+
+    expect(await operation.call(t, connection, target, owner)).toMatchObject({ status: operation.succeeds });
+  });
+
+  test.each(BY_OPERATION)("$label on a machine and task stored by 0.3.0 is refused to every owner and writes nothing", async ({ operation }) => {
+    const { t, connection } = await connectedPool();
+    // 0.3.0's connector stored the organization's name as the owner of every machine it registered.
+    await t.mutation(api.workpool.registerMachine, {
+      organization: ORGANIZATION,
+      pool: POOL,
+      deviceId: alicesLaptop.deviceId,
+      ownerHolder: ORGANIZATION,
+      accountId: "alice",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+    });
+    expect(await enqueue(t, connection)).toMatchObject({ task: { status: "assigned", assignedOwnerHolder: ORGANIZATION } });
+    if (operation.stage === "running") {
+      const legacyClaim = {
+        organization: ORGANIZATION,
+        pool: POOL,
+        taskId: TASK,
+        deviceId: alicesLaptop.deviceId,
+        ownerHolder: ORGANIZATION,
+        accountId: "alice",
+      };
+      expect(await t.mutation(api.workpool.claimTask, legacyClaim)).toMatchObject({ status: "claimed" });
+    }
+    const before = await rowsOf(t);
+    const target = { deviceId: alicesLaptop.deviceId, taskId: TASK };
+    for (const caller of [alicesLaptop, { ...reviewWorker, deviceId: alicesLaptop.deviceId }]) {
+      expect(await operation.call(t, connection, target, caller)).toEqual({ status: "refused", reason: operation.refusal });
+    }
+    expect(await rowsOf(t)).toEqual(before);
+  });
+
+  test("the pool's administrator frees a device ID stored by 0.3.0, and its owner registers it again", async () => {
+    const { t, connection } = await connectedPool();
+    await t.mutation(api.workpool.registerMachine, {
+      organization: ORGANIZATION,
+      pool: POOL,
+      deviceId: alicesLaptop.deviceId,
+      ownerHolder: ORGANIZATION,
+      accountId: "alice",
+      hostKind: "local",
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+    });
+    const target = { deviceId: alicesLaptop.deviceId, taskId: TASK };
+    expect(await register(t, connection, target, alicesLaptop)).toEqual({ status: "refused", reason: MACHINE_NOT_OWNED });
+
+    expect(await t.action(api.machines.remove, { connection, organization: ORGANIZATION, id: `${POOL}/${alicesLaptop.deviceId}` })).toEqual({
+      status: "removed",
+    });
+    expect(await register(t, connection, target, alicesLaptop)).toMatchObject({
+      status: "registered",
+      machine: { ownerHolder: alicesLaptop.owner, accountId: "alice" },
+    });
+  });
+
+  test("machine.create records the owner its spec gives, and register refuses another owner on that device ID", async () => {
+    const { t, connection } = await connectedPool();
+    const spec = {
+      pool: POOL,
+      deviceId: reviewWorker.deviceId,
+      owner: reviewWorker.owner,
+      hostKind: "digitalocean" as const,
+      maxConcurrent: 1,
+      capabilities: baseCapabilities,
+    };
+    expect(await t.action(api.machines.create, { connection, organization: ORGANIZATION, spec })).toMatchObject({
+      status: "ready",
+      resource: { ownerHolder: reviewWorker.owner },
+    });
+    const target = { deviceId: reviewWorker.deviceId, taskId: TASK };
+    const before = await rowsOf(t);
+    expect(await register(t, connection, target, { ...buildWorker, deviceId: reviewWorker.deviceId })).toEqual({
+      status: "refused",
+      reason: MACHINE_NOT_OWNED,
+    });
+    expect(await rowsOf(t)).toEqual(before);
+    expect(await register(t, connection, target, reviewWorker)).toMatchObject({ status: "registered" });
+  });
+
+  test("register refuses an empty owner before it writes anything", async () => {
+    const { t, connection } = await connectedPool();
+    const before = await rowsOf(t);
+    expect(await register(t, connection, { deviceId: reviewWorker.deviceId, taskId: TASK }, { ...reviewWorker, owner: "" })).toEqual({
+      status: "refused",
+      reason: "A machine needs an owner, and the organization's code gave none.",
+    });
+    expect(await rowsOf(t)).toEqual(before);
+  });
+
+  test("a removed machine's assigned and running tasks go back to the queue and are handed to another machine", async () => {
+    const { t, connection } = await connectedPool();
+    const alices = { deviceId: alicesLaptop.deviceId, taskId: TASK };
+    expect(await registerWith(2)(t, connection, alices, alicesLaptop)).toMatchObject({ status: "registered" });
+    expect(await enqueue(t, connection, "job-running")).toMatchObject({ task: { status: "assigned", assignedDeviceId: alicesLaptop.deviceId } });
+    expect(await claim(t, connection, { ...alices, taskId: "job-running" }, alicesLaptop)).toMatchObject({ status: "claimed" });
+    expect(await enqueue(t, connection, "job-assigned")).toMatchObject({ task: { status: "assigned", assignedDeviceId: alicesLaptop.deviceId } });
+    expect(await registerWith(2)(t, connection, { deviceId: reviewWorker.deviceId, taskId: TASK }, reviewWorker)).toMatchObject({
+      status: "registered",
+      assignedTaskIds: [],
+    });
+
+    expect(await removeMachine(t, connection, alicesLaptop.deviceId)).toEqual({ status: "removed" });
+
+    const { machines, tasks } = await rowsOf(t);
+    expect(machines.map((machine) => machine.deviceId)).toEqual([reviewWorker.deviceId]);
+    const handedOut = ["assigned" as const, Option.some(reviewWorker.deviceId), Option.some(reviewWorker.owner)];
+    const handedTo = (task: (typeof tasks)[number]) => [task.status, Option.fromNullOr(task.assignedDeviceId), Option.fromNullOr(task.assignedOwnerHolder)];
+    expect(Object.fromEntries(tasks.map((task) => [task.taskId, handedTo(task)]))).toEqual({
+      "job-assigned": handedOut,
+      "job-running": handedOut,
+    });
+    // The removed machine's worker, still running its task, can no longer report on it.
+    expect(await claim(t, connection, { ...alices, taskId: "job-running" }, alicesLaptop)).toEqual({ status: "refused", reason: TASK_NOT_OWNED });
+  });
+
+  test("a new owner of a removed machine's device ID sees none of the old owner's tasks", async () => {
+    const { t, connection } = await connectedPool();
+    const alices = { deviceId: alicesLaptop.deviceId, taskId: TASK };
+    const bobOnAlicesId = { ...bobsLaptop, deviceId: alicesLaptop.deviceId };
+    const watch = (caller: Caller) => callQuery(t, "tasks:watch", inThePool(connection, { deviceId: caller.deviceId, taskId: TASK }, caller));
+    expect(await register(t, connection, alices, alicesLaptop)).toMatchObject({ status: "registered" });
+    expect(await enqueue(t, connection)).toMatchObject({ task: { status: "assigned", assignedDeviceId: alicesLaptop.deviceId } });
+    expect(await register(t, connection, { deviceId: reviewWorker.deviceId, taskId: TASK }, reviewWorker)).toMatchObject({ assignedTaskIds: [] });
+
+    expect(await removeMachine(t, connection, alicesLaptop.deviceId)).toEqual({ status: "removed" });
+    expect(await register(t, connection, alices, bobOnAlicesId)).toMatchObject({ status: "registered", machine: { ownerHolder: bobsLaptop.owner } });
+
+    expect(await watch(bobOnAlicesId)).toEqual({ status: "assigned", tasks: [] });
+    expect(await watch(reviewWorker)).toMatchObject({ status: "assigned", tasks: [{ taskId: TASK, assignedOwnerHolder: reviewWorker.owner }] });
+
+    // Even a task row still naming the device ID under the old owner is not the new owner's to see.
+    await t.run(async (ctx) => {
+      const maybeTask = Option.fromNullOr(
+        await ctx.db
+          .query("workpoolTasks")
+          .withIndex("by_pool_task", (q) => q.eq("organization", ORGANIZATION).eq("pool", POOL).eq("taskId", TASK))
+          .unique(),
+      );
+      await ctx.db.patch(Option.getOrThrow(maybeTask)._id, {
+        assignedDeviceId: alicesLaptop.deviceId,
+        assignedOwnerHolder: alicesLaptop.owner,
+        assignedAccountId: "alice",
+      });
+    });
+    expect(await watch(bobOnAlicesId)).toEqual({ status: "assigned", tasks: [] });
+  });
+
+  test("a machine holding more tasks than one removal moves is kept, untouched", async () => {
+    const { t, connection } = await connectedPool();
+    expect(await registerWith(65)(t, connection, { deviceId: reviewWorker.deviceId, taskId: TASK }, reviewWorker)).toMatchObject({ status: "registered" });
+    for (let index = 0; index < 65; index += 1) {
+      expect(await enqueue(t, connection, `job-${index}`)).toMatchObject({ task: { status: "assigned", assignedDeviceId: reviewWorker.deviceId } });
+    }
+    const before = await rowsOf(t);
+
+    expect(await removeMachine(t, connection, reviewWorker.deviceId)).toEqual({ status: "refused", reason: expect.stringContaining(MACHINE_HOLDS_TOO_MANY) });
+    expect(await rowsOf(t)).toEqual(before);
+  });
+
+  test("every worker operation reads through a database whose query offers only withIndex, so no read can scan a table", () => {
+    expectTypeOf<keyof ReturnType<DbQueryCtx["db"]["query"]>>().toEqualTypeOf<"withIndex">();
+    expectTypeOf<keyof ReturnType<DbMutationCtx["db"]["query"]>>().toEqualTypeOf<"withIndex">();
+    expectTypeOf<Parameters<typeof watchTasksInDb>[0]>().toEqualTypeOf<DbQueryCtx>();
+    expectTypeOf<Parameters<typeof registerMachineInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
+    expectTypeOf<Parameters<typeof heartbeatMachineInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
+    expectTypeOf<Parameters<typeof drainMachineInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
+    expectTypeOf<Parameters<typeof unregisterMachineInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
+    expectTypeOf<Parameters<typeof claimTaskInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
+    expectTypeOf<Parameters<typeof renewLeaseInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
+    expectTypeOf<Parameters<typeof completeTaskInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
+    expectTypeOf<Parameters<typeof failTaskInDb>[0]>().toEqualTypeOf<DbMutationCtx>();
   });
 });

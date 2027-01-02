@@ -440,6 +440,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             deviceId: string;
             hostKind: "local" | "kubernetes" | "digitalocean" | "other";
             maxConcurrent: number;
+            owner: string;
             pool: string;
             warmKeys?: Array<string>;
           };
@@ -494,6 +495,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           connection: string;
           id: string;
           organization: string;
+          owner: string;
         },
         | {
             machine: {
@@ -582,6 +584,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           id: string;
           maxConcurrent?: number;
           organization: string;
+          owner: string;
           status?: "online" | "draining" | "offline";
           warmKeys?: Array<string>;
         },
@@ -681,6 +684,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           id: string;
           maxConcurrent: number;
           organization: string;
+          owner: string;
           warmKeys?: Array<string>;
         },
         | {
@@ -744,6 +748,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           connection: string;
           id: string;
           organization: string;
+          owner: string;
         },
         | {
             machine: {
@@ -1047,6 +1052,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           id: string;
           leaseMs?: number;
           organization: string;
+          owner: string;
         },
         | {
             status: "claimed";
@@ -1114,6 +1120,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             retryable?: boolean;
             spend?: Record<string, number>;
           };
+          owner: string;
           warmKeys?: Array<string>;
         },
         | {
@@ -1336,6 +1343,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           error: string;
           id: string;
           organization: string;
+          owner: string;
           retryable?: boolean;
           spend?: Record<string, number>;
         },
@@ -1549,6 +1557,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           id: string;
           leaseMs?: number;
           organization: string;
+          owner: string;
         },
         | {
             status: "renewed";
@@ -1695,6 +1704,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           id: string;
           limit?: number;
           organization: string;
+          owner: string;
         },
         | {
             status: "assigned";
